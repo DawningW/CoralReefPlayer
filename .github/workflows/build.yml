@@ -106,8 +106,8 @@ jobs:
       if: matrix.lang == 'cangjie'
       uses: Zxilly/setup-cangjie@v2
       with:
-        channel: lts
-        version: auto
+        channel: sts
+        version: '1.2.1'
 
     - name: Setup emsdk
       if: matrix.lang == 'wasm'
@@ -170,7 +170,7 @@ jobs:
           cangjie)
             cd build/binding/cangjie
             export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:$(pwd)/lib
-            cjpm test || echo "::warning::Cangjie test failed due to some CJThread issues, force marked as successful before the problem was resolved."
+            cjpm test
             ;;
         esac
 

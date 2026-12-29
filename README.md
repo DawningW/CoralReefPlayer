@@ -199,7 +199,9 @@ CoralReefPlayer 支持交叉编译，可使用 CMake 的工具链文件进行交
 
 ### 仓颉
 
-启用 `BUILD_CANGJIE_BINDING` 选项，然后运行 `cangjie-package` 目标即可在 install 目录中生成包含仓颉代码的 zip 压缩文件。
+Linux 下请使用仓颉 SDK 1.2.0 或更高版本。1.0.x 运行时在回调线程退出后可能发生段错误。
+
+启用 `BUILD_CANGJIE_BINDING` 选项，然后运行 `cangjie-package` 目标即可在构建目录的 `binding/cangjie` 下生成并编译仓颉项目。
 
 ### WASM
 
