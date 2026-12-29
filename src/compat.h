@@ -10,6 +10,7 @@ using CRPFlag = std::atomic_flag;
 
 #else
 
+#include <exception>
 #include <functional>
 #include <stdexcept>
 #include <emscripten.h>
