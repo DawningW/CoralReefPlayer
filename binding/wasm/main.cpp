@@ -1,3 +1,4 @@
+#include <cstring>
 #include <string>
 #include <array>
 #include <unordered_map>
@@ -40,58 +41,106 @@ struct JSFrame {
     uint64_t pts;
 };
 
-#ifdef __EMSCRIPTEN_PTHREADS__
-ProxyingQueue g_queue;
-#else
+#ifndef __EMSCRIPTEN_PTHREADS__
 int g_player_count = 0;
 #endif
 std::unordered_map<crp_handle, val> g_callbacks;
 
+static void js_callback_on_main(int event, void* data, void* user_data) {
+    auto it = g_callbacks.find((crp_handle) user_data);
+    if (it == g_callbacks.end()) {
+        return;
+    }
+    val callback = it->second;
+    if (event == CRP_EV_NEW_FRAME) {
+        if (data == nullptr) {
+            return;
+        }
+        Frame* cFrame = (Frame*) data;
+        JSFrame frame{};
+        frame.width = cFrame->width;
+        frame.height = cFrame->height;
+        frame.format = (Format) cFrame->format;
+        frame.pts = cFrame->pts;
+        if (frame.format == CRP_YUV420P || frame.format == CRP_NV12 || frame.format == CRP_NV21) {
+            val arr = val::array();
+            for (int i = 0; i < 4; i++) {
+                if (cFrame->data[i] == nullptr) {
+                    break;
+                }
+                int plane_h = (frame.height > 0)
+                    ? ((i == 0) ? frame.height : ((frame.height - 1) / 2 + 1))
+                    : 0;
+                size_t plane_len = (plane_h > 0 && cFrame->stride[i] > 0)
+                    ? static_cast<size_t>(plane_h) * static_cast<size_t>(cFrame->stride[i])
+                    : 0;
+                arr.set(i, val(typed_memory_view(plane_len, cFrame->data[i])));
+                frame.stride[i] = cFrame->stride[i];
+            }
+            frame.data = arr;
+        } else {
+            size_t len = (cFrame->data[0] != nullptr && frame.height > 0 && cFrame->stride[0] > 0)
+                ? static_cast<size_t>(frame.height) * static_cast<size_t>(cFrame->stride[0])
+                : 0;
+            frame.data = val(typed_memory_view(len, cFrame->data[0]));
+            frame.stride[0] = cFrame->stride[0];
+        }
+        callback((Event) event, frame);
+    } else if (event == CRP_EV_NEW_AUDIO) {
+        if (data == nullptr) {
+            return;
+        }
+        Frame* cFrame = (Frame*) data;
+        JSFrame frame{};
+        frame.sample_rate = cFrame->sample_rate;
+        frame.channels = cFrame->channels;
+        frame.format = (Format) cFrame->format;
+        frame.pts = cFrame->pts;
+        size_t len = (cFrame->data[0] != nullptr && cFrame->stride[0] > 0)
+            ? static_cast<size_t>(cFrame->stride[0]) : 0;
+        frame.data = val(typed_memory_view(len, cFrame->data[0]));
+        frame.stride[0] = cFrame->stride[0];
+        callback((Event) event, frame);
+    } else if (event == CRP_EV_VIDEO_EXTRADATA || event == CRP_EV_AUDIO_EXTRADATA) {
+        if (data == nullptr) {
+            return;
+        }
+        EventData* ed = (EventData*) data;
+        size_t len = (ed->extra_data.data != nullptr && ed->extra_data.size > 0)
+            ? static_cast<size_t>(ed->extra_data.size) : 0;
+        callback((Event) event, val(typed_memory_view(len, ed->extra_data.data)));
+    } else {
+        callback((Event) event, (uintptr_t) data);
+    }
+}
+
+#ifdef __EMSCRIPTEN_PTHREADS__
+struct JsCallbackArgs {
+    int event;
+    void* data;
+    void* user_data;
+};
+
+static void js_callback_trampoline(void* arg) {
+    auto* a = static_cast<JsCallbackArgs*>(arg);
+    js_callback_on_main(a->event, a->data, a->user_data);
+}
+#endif
+
 void js_callback(int event, void* data, void* user_data) {
 #ifdef __EMSCRIPTEN_PTHREADS__
-    g_queue.proxySync(emscripten_main_runtime_thread_id(), [&] {
-#endif
-        val callback = g_callbacks[(crp_handle) user_data];
-        if (event == CRP_EV_NEW_FRAME) {
-            Frame* cFrame = (Frame*) data;
-            JSFrame frame{};
-            frame.width = cFrame->width;
-            frame.height = cFrame->height;
-            frame.format = (Format) cFrame->format;
-            frame.pts = cFrame->pts;
-            if (frame.format == CRP_YUV420P || frame.format == CRP_NV12 || frame.format == CRP_NV21) {
-                val data = val::array();
-                for (int i = 0; i < 4; i++) {
-                    if (cFrame->data[i] == nullptr) {
-                        break;
-                    }
-                    data.set(i, val(typed_memory_view(frame.height >> !!i * cFrame->stride[i], cFrame->data[i])));
-                    frame.stride[i] = cFrame->stride[i];
-                }
-                frame.data = data;
-            } else {
-                frame.data = val(typed_memory_view(frame.height * cFrame->stride[0], cFrame->data[0]));
-                frame.stride[0] = cFrame->stride[0];
-            }
-            callback((Event) event, frame);
-        } else if (event == CRP_EV_NEW_AUDIO) {
-            Frame* cFrame = (Frame*) data;
-            JSFrame frame{};
-            frame.sample_rate = cFrame->sample_rate;
-            frame.channels = cFrame->channels;
-            frame.format = (Format) cFrame->format;
-            frame.pts = cFrame->pts;
-            frame.data = val(typed_memory_view(cFrame->stride[0], cFrame->data[0]));
-            frame.stride[0] = cFrame->stride[0];
-            callback((Event) event, frame);
-        } else if (event == CRP_EV_VIDEO_EXTRADATA || event == CRP_EV_AUDIO_EXTRADATA) {
-            EventData* ed = (EventData*) data;
-            callback((Event) event, val(typed_memory_view(ed->extra_data.size, ed->extra_data.data)));
-        } else {
-            callback((Event) event, (uintptr_t) data);
-        }
-#ifdef __EMSCRIPTEN_PTHREADS__
-    });
+    if (emscripten_is_main_runtime_thread()) {
+        js_callback_on_main(event, data, user_data);
+        return;
+    }
+    JsCallbackArgs args{event, data, user_data};
+    emscripten_proxy_sync(
+        emscripten_proxy_get_system_queue(),
+        emscripten_main_runtime_thread_id(),
+        js_callback_trampoline,
+        &args);
+#else
+    js_callback_on_main(event, data, user_data);
 #endif
 }
 
@@ -160,6 +209,11 @@ EMSCRIPTEN_BINDINGS(coralreefplayer) {
         return (uintptr_t) crp_create();
     }, return_value_policy::reference());
     function("destroy", +[](uintptr_t handle) {
+        if (handle == 0) {
+            return;
+        }
+        crp_destroy((crp_handle) handle);
+        g_callbacks.erase((crp_handle) handle);
 #ifndef __EMSCRIPTEN_PTHREADS__
         if (g_player_count > 0) {
             g_player_count--;
@@ -168,13 +222,17 @@ EMSCRIPTEN_BINDINGS(coralreefplayer) {
             }
         }
 #endif
-        crp_destroy((crp_handle) handle);
-        g_callbacks.erase((crp_handle) handle);
     }, allow_raw_pointers());
     function("auth", +[](uintptr_t handle, std::string username, std::string password, bool is_md5) {
+        if (handle == 0) {
+            return;
+        }
         crp_auth((crp_handle) handle, username.c_str(), password.c_str(), is_md5);
     }, allow_raw_pointers());
     function("play", +[](uintptr_t handle, std::string url, JSOption &option, val callback) {
+        if (handle == 0) {
+            return;
+        }
         Option cOption{};
         if (option.transport.has_value()) {
             cOption.transport = option.transport.value();
@@ -190,6 +248,7 @@ EMSCRIPTEN_BINDINGS(coralreefplayer) {
         }
         if (option.hw_device.has_value()) {
             std::strncpy(cOption.video.hw_device, option.hw_device->c_str(), sizeof(cOption.video.hw_device) - 1);
+            cOption.video.hw_device[sizeof(cOption.video.hw_device) - 1] = '\0';
         }
         if (option.enable_audio.has_value()) {
             cOption.enable_audio = option.enable_audio.value();
@@ -206,14 +265,21 @@ EMSCRIPTEN_BINDINGS(coralreefplayer) {
         if (option.timeout.has_value()) {
             cOption.timeout = option.timeout.value();
         }
+        crp_stop((crp_handle) handle);
         g_callbacks[(crp_handle) handle] = callback;
         crp_play((crp_handle) handle, url.c_str(), &cOption, js_callback, (crp_handle) handle);
     }, allow_raw_pointers());
     function("replay", +[](uintptr_t handle) {
-        return crp_replay((crp_handle) handle);
+        if (handle == 0) {
+            return;
+        }
+        crp_replay((crp_handle) handle);
     }, allow_raw_pointers());
     function("stop", +[](uintptr_t handle) {
-        return crp_stop((crp_handle) handle);
+        if (handle == 0) {
+            return;
+        }
+        crp_stop((crp_handle) handle);
     }, allow_raw_pointers());
     function("version_code", &crp_version_code);
     function("version_str", +[]() {

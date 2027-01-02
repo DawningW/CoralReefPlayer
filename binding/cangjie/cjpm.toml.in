@@ -2,7 +2,7 @@
   cjc-version = "1.0.0"
   name = "coralreefplayer_cj"
   description = "Cangjie binding for CoralReefPlayer"
-  version = "@PROJECT_VERSION@.0"
+  version = "@CRP_SEMVER@"
   target-dir = ""
   src-dir = ""
   output-type = "static"

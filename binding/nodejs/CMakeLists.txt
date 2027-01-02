@@ -1,5 +1,11 @@
 project(coralreefplayer-js VERSION ${CoralReefPlayer_VERSION})
 
+if(DEFINED PROJECT_VERSION_PATCH AND NOT "${PROJECT_VERSION_PATCH}" STREQUAL "")
+    set(CRP_SEMVER "${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}.${PROJECT_VERSION_PATCH}")
+else()
+    set(CRP_SEMVER "${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}.0")
+endif()
+
 if(NOT OHOS)
     include(copy_libs)
 
@@ -32,21 +38,14 @@ if(NOT OHOS)
         )
     ")
 
-    add_custom_command(
-        OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/binding.gyp
+    add_custom_target(node-prepare
         COMMAND ${CMAKE_COMMAND}
                 -DCRP_INCLUDE_DIR="${CRP_INCLUDE_DIR}"
                 -DCRP_LIBRARY_DIR="$<TARGET_FILE_DIR:CoralReefPlayer>"
                 -DCRP_LIBRARY=CoralReefPlayer
                 -P ${CMAKE_CURRENT_BINARY_DIR}/generate.cmake
-        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/binding.gyp.in
-    )
-
-    add_custom_target(node-prepare
-        COMMAND echo "Build nodejs binding"
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
         DEPENDS CoralReefPlayer
-                ${CMAKE_CURRENT_BINARY_DIR}/binding.gyp
     )
     add_copy_libs_command(node-prepare prebuilds/)
 

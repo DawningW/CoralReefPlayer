@@ -1,6 +1,6 @@
 [package]
 name = "coralreefplayer-rs"
-version = "@PROJECT_VERSION@.0"
+version = "@CRP_SEMVER@"
 authors = ["Wu Chen"]
 edition = "2021"
 description = "Rust binding for CoralReefPlayer"

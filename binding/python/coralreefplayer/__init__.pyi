@@ -28,8 +28,10 @@ EVENT_PLAYING: Event
 EVENT_END: Event
 EVENT_STOP: Event
 EVENT_NEW_AUDIO: Event
+EVENT_VIDEO_EXTRADATA: Event
+EVENT_AUDIO_EXTRADATA: Event
 
-class Option(TypedDict):
+class Option(TypedDict, total=False):
     transport: Transport
     width: int
     height: int
@@ -41,22 +43,26 @@ class Option(TypedDict):
     audio_format: Format
     timeout: int
 
-class Frame(TypedDict):
+class Frame(TypedDict, total=False):
     width: Optional[int]
     height: Optional[int]
     sample_rate: Optional[int]
     channels: Optional[int]
     format: Format
-    data: Buffer | List[Buffer]
+    data: Union[Buffer, List[Buffer]]
     pts: int
 
 class Player:
     def __init__(self) -> None: ...
+    def __enter__(self) -> "Player": ...
+    def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> Optional[bool]: ...
     def release(self) -> None: ...
     def auth(self, username: str, password: str, is_md5: bool) -> None: ...
-    def play(self, url: str, option: Option, callback: Callable[[Event, Union[int, Frame, memoryview]], None]) -> None: ...
+    def play(self, url: str, option: Option, callback: Callable[[Event, Optional[Union[int, Frame, memoryview]]], None]) -> None: ...
     def replay(self) -> None: ...
     def stop(self) -> None: ...
 
 def version_code() -> int: ...
 def version_str() -> str: ...
+
+__version__: str

@@ -9,7 +9,10 @@ const PATH_VAR = function() {
         return 'LD_LIBRARY_PATH';
     }
 }();
-process.env[PATH_VAR] = `${process.env[PATH_VAR]}${path.delimiter}${path.resolve(root, 'prebuilds')}`;
+const prebuildsDir = path.resolve(root, 'prebuilds');
+process.env[PATH_VAR] = process.env[PATH_VAR]
+    ? `${process.env[PATH_VAR]}${path.delimiter}${prebuildsDir}`
+    : prebuildsDir;
 
 const addon = require('node-gyp-build')(root);
 
@@ -53,21 +56,27 @@ class Player {
         this.callback = null
     }
     release() {
-        addon.destroy(this.handle)
+        if (!this.handle) return
+        const handle = this.handle
         this.handle = null
         this.callback = null
+        addon.destroy(handle)
     }
     auth(username, password, isMD5) {
+        if (!this.handle) return
         addon.auth(this.handle, username, password, isMD5)
     }
     play(url, option, callback) {
+        if (!this.handle) return
         this.callback = callback // avoid GC
         addon.play(this.handle, url, option, callback)
     }
     replay() {
+        if (!this.handle) return
         addon.replay(this.handle)
     }
     stop() {
+        if (!this.handle) return
         addon.stop(this.handle)
     }
 }

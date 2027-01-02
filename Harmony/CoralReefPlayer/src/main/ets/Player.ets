@@ -69,21 +69,36 @@ export class Player {
     this.callback = undefined;
   }
   release(): void {
+    if (!this.handle) {
+      return;
+    }
     crp.destroy(this.handle);
     this.handle = undefined;
     this.callback = undefined;
   }
   auth(username: string, password: string, isMD5: boolean): void {
+    if (!this.handle) {
+      return;
+    }
     crp.auth(this.handle, username, password, isMD5);
   }
   play(url: string, option: Option, callback: (event: Event, data: EventData) => void): void {
+    if (!this.handle) {
+      return;
+    }
     this.callback = callback; // avoid GC
     crp.play(this.handle, url, option, callback);
   }
   replay(): void {
+    if (!this.handle) {
+      return;
+    }
     crp.replay(this.handle);
   }
   stop(): void {
+    if (!this.handle) {
+      return;
+    }
     crp.stop(this.handle);
   }
 }

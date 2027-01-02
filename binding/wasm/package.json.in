@@ -1,6 +1,6 @@
 {
   "name": "coralreefplayer-wasm@MT_SUFFIX@",
-  "version": "@PROJECT_VERSION@",
+  "version": "@CRP_SEMVER@",
   "description": "WebAssembly binding for CoralReefPlayer",
   "main": "index.js",
   "module": "index.mjs",

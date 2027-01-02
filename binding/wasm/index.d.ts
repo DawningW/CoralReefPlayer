@@ -33,16 +33,16 @@ export enum Event {
 }
 
 export interface Option {
-    transport: Transport;
-    width: number;
-    height: number;
-    video_format: Format;
-    hw_device: string;
-    enable_audio: boolean;
-    sample_rate: number;
-    channels: number;
-    audio_format: Format;
-    timeout: number;
+    transport?: Transport;
+    width?: number;
+    height?: number;
+    video_format?: Format;
+    hw_device?: string;
+    enable_audio?: boolean;
+    sample_rate?: number;
+    channels?: number;
+    audio_format?: Format;
+    timeout?: number;
 }
 
 export interface Frame {

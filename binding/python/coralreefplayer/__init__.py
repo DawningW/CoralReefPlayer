@@ -2,9 +2,9 @@ import sys
 import os
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-if "win" in sys.platform:
+if sys.platform == "win32":
     PATH_VAR = "PATH"
-elif "darwin" in sys.platform:
+elif sys.platform == "darwin":
     PATH_VAR = "DYLD_LIBRARY_PATH"
 else:
     PATH_VAR = "LD_LIBRARY_PATH"
@@ -50,22 +50,46 @@ class Player():
         self.handle = ext.create()
         self.callback = None
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.release()
+        return False
+
+    def __del__(self):
+        try:
+            self.release()
+        except Exception:
+            pass
+
     def release(self):
-        ext.destroy(self.handle)
-        self.handle = None
-        self.callback = None
+        handle = getattr(self, "handle", None)
+        if handle is not None:
+            self.handle = None
+            self.callback = None
+            if ext is not None:
+                ext.destroy(handle)
 
     def auth(self, username, password, is_md5):
+        if self.handle is None:
+            return
         ext.auth(self.handle, username, password, is_md5)
 
     def play(self, url, option, callback):
+        if self.handle is None:
+            return
         self.callback = callback
         ext.play(self.handle, url, option, callback)
 
     def replay(self):
+        if self.handle is None:
+            return
         ext.replay(self.handle)
 
     def stop(self):
+        if self.handle is None:
+            return
         ext.stop(self.handle)
 
 version_code = ext.version_code

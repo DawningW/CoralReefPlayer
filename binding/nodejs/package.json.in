@@ -1,6 +1,6 @@
 {
   "name": "coralreefplayer-js",
-  "version": "@PROJECT_VERSION@",
+  "version": "@CRP_SEMVER@",
   "description": "Node.js binding for CoralReefPlayer",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",

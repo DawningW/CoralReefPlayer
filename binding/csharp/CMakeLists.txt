@@ -15,7 +15,7 @@ file(
 
 # Runtime IDentifier
 # see: https://docs.microsoft.com/en-us/dotnet/core/rid-catalog
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)")
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)")
     set(DOTNET_PLATFORM arm64)
 else()
     set(DOTNET_PLATFORM x64)
@@ -47,7 +47,7 @@ option(USE_DOTNET_481 "Use .Net Framework 4.8.1" OFF)
 option(USE_DOTNET_STD_20 "Use .Net Standard 2.0" ON)
 option(USE_DOTNET_STD_21 "Use .Net Standard 2.1" OFF)
 # .Net Core 3.1 LTS is not available for osx arm64
-if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)")
+if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)")
     set(USE_DOTNET_CORE_31 OFF)
 else()
     option(USE_DOTNET_CORE_31 "Use .Net Core 3.1 LTS" OFF)

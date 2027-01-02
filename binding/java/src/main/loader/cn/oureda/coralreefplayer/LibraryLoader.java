@@ -6,7 +6,7 @@ import java.net.URL;
 import java.nio.file.FileSystem;
 import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
-import java.util.Map;
+import java.util.Collections;
 
 public class LibraryLoader {
     static {
@@ -33,17 +33,20 @@ public class LibraryLoader {
 
     public static void extractFromJar(String src, Path dst) throws URISyntaxException, IOException {
         URL resource = LibraryLoader.class.getResource(src);
+        if (resource == null) {
+            throw new FileNotFoundException("Resource not found: " + src);
+        }
         FileSystem fileSystem = null;
         Path jarPath;
         try {
-            fileSystem = FileSystems.newFileSystem(resource.toURI(), Map.of());
+            fileSystem = FileSystems.newFileSystem(resource.toURI(), Collections.<String, Object>emptyMap());
             jarPath = fileSystem.getPath("/");
         } catch (Exception e) {
             jarPath = Paths.get(resource.toURI());
         }
 
-        Path jarPath2 = jarPath;
-        Files.walkFileTree(jarPath, new SimpleFileVisitor<>() {
+        final Path jarPath2 = jarPath;
+        Files.walkFileTree(jarPath, new SimpleFileVisitor<Path>() {
             private Path currentTarget;
 
             @Override
@@ -84,19 +87,21 @@ public class LibraryLoader {
     public static void load(String libName) throws IOException {
         String fullLibName = System.mapLibraryName(libName);
         URL url = LibraryLoader.class.getResource("/native/" + fullLibName);
-        Path tempDir = Path.of(System.getProperty("java.io.tmpdir"), "CoralReefPlayer");
+        if (url == null) {
+            throw new FileNotFoundException("Native library resource not found: /native/" + fullLibName);
+        }
+        Path tempDir = Paths.get(System.getProperty("java.io.tmpdir"), "CoralReefPlayer");
         if (!Files.exists(tempDir))
-            Files.createDirectory(tempDir);
+            Files.createDirectories(tempDir);
         File file = tempDir.resolve(fullLibName).toFile();
-        
-        InputStream in = url.openStream();
-        OutputStream out = new FileOutputStream(file);
-        int length;
-        byte[] buffer = new byte[8192];
-        while ((length = in.read(buffer)) > 0)
-            out.write(buffer, 0, length);
-        in.close();
-        out.close();
+
+        try (InputStream in = url.openStream();
+             OutputStream out = new FileOutputStream(file)) {
+            int length;
+            byte[] buffer = new byte[8192];
+            while ((length = in.read(buffer)) > 0)
+                out.write(buffer, 0, length);
+        }
 
         file.deleteOnExit();
         System.load(file.getAbsolutePath());

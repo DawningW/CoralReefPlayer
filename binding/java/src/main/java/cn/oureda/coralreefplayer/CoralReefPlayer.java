@@ -1,5 +1,7 @@
 package cn.oureda.coralreefplayer;
 
+import java.util.concurrent.atomic.AtomicLong;
+
 public class CoralReefPlayer {
     public static final int TRANSPORT_UDP = 0;
     public static final int TRANSPORT_TCP = 1;
@@ -28,31 +30,50 @@ public class CoralReefPlayer {
     public static final int EVENT_VIDEO_EXTRADATA = 7;
     public static final int EVENT_AUDIO_EXTRADATA = 8;
 
-    private long handle;
+    private final AtomicLong handle;
 
     public CoralReefPlayer() {
-        handle = NativeMethods.crp_create();
+        handle = new AtomicLong(NativeMethods.crp_create());
     }
 
     public void release() {
-        NativeMethods.crp_destroy(handle);
-        handle = 0;
+        long h = handle.getAndSet(0);
+        if (h == 0) {
+            return;
+        }
+        NativeMethods.crp_destroy(h);
     }
 
     public void auth(String username, String password, boolean isMD5) {
-        NativeMethods.crp_auth(handle, username, password, isMD5);
+        long h = handle.get();
+        if (h == 0) {
+            return;
+        }
+        NativeMethods.crp_auth(h, username, password, isMD5);
     }
 
     public void play(String url, Option option, Callback callback) {
-        NativeMethods.crp_play(handle, url, option, callback);
+        long h = handle.get();
+        if (h == 0) {
+            return;
+        }
+        NativeMethods.crp_play(h, url, option, callback);
     }
 
     public void replay() {
-        NativeMethods.crp_replay(handle);
+        long h = handle.get();
+        if (h == 0) {
+            return;
+        }
+        NativeMethods.crp_replay(h);
     }
 
     public void stop() {
-        NativeMethods.crp_stop(handle);
+        long h = handle.get();
+        if (h == 0) {
+            return;
+        }
+        NativeMethods.crp_stop(h);
     }
 
     public static int versionCode() {

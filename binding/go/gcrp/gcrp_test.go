@@ -1,6 +1,7 @@
 package gcrp
 
 import (
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -24,7 +25,7 @@ func (cb MyCallback) OnFrame(isAudio bool, frame Frame) {
 
 func TestPull(t *testing.T) {
 	t.Logf("CoralReefPlayer version: %s (%d)", VersionStr(), VersionCode())
-	hasFrame := false
+	var hasFrame int32
 	player := Create()
 	defer player.Destroy()
 	option := Option{
@@ -50,16 +51,16 @@ func TestPull(t *testing.T) {
 			} else {
 				t.Logf("audio: %dx%d, format: %d, pts: %d", frame.SampleRate, frame.Channels, frame.Format, frame.PTS)
 			}
-			hasFrame = true
+			atomic.StoreInt32(&hasFrame, 1)
 		},
 	})
 	for i := 0; i < 10; i++ {
 		time.Sleep(1 * time.Second)
-		if hasFrame {
+		if atomic.LoadInt32(&hasFrame) != 0 {
 			break
 		}
 	}
-	if !hasFrame {
+	if atomic.LoadInt32(&hasFrame) == 0 {
 		t.Error("No frame received")
 	}
 }

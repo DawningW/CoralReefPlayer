@@ -10,6 +10,10 @@ struct Index {
   @State url: string = 'rtsp://127.0.0.1:8554/test';
   player: PlayerController = new PlayerController();
 
+  aboutToDisappear() {
+    this.player.release();
+  }
+
   toast(message: string) {
     this.promptAction.showToast({
       message: message
