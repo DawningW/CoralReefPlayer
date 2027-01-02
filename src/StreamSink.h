@@ -29,6 +29,7 @@ protected:
 
 private:
     u_int8_t* fReceiveBuffer;
+    AVPacket* fPacket;
     const char *fMediumName;
     const char *fCodecName;
     Callback fCallback;
@@ -61,6 +62,7 @@ public:
 
 private:
     Callback onFrame;
+    AVPacket* fPacket;
     std::vector<uint8_t> buffer;
     Matcher<uint8_t> boundaryMatcher;
     Matcher<uint8_t> startMatcher;

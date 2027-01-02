@@ -285,7 +285,11 @@ unsigned MPEG2TransportStreamParser
 PIDState_STREAM::PIDState_STREAM(MPEG2TransportStreamParser& parser,
 				 u_int16_t pid, u_int16_t programNumber, u_int8_t streamType)
   : PIDState(parser, pid, STREAM),
-    program_number(programNumber), stream_type(streamType), lastSeenPTS(0.0) {
+    program_number(programNumber), stream_type(streamType), lastSeenPTS(0.0),
+#if CRP_MODIFY
+    streamFramer(NULL),
+#endif
+    streamSink(NULL) {
   // Create the 'source' and 'sink' objects for this track, and 'start playing' them:
   streamSource = new MPEG2TransportStreamDemuxedTrack(parser, pid);
 
@@ -308,5 +312,13 @@ PIDState_STREAM::PIDState_STREAM(MPEG2TransportStreamParser& parser,
 
 PIDState_STREAM::~PIDState_STREAM() {
   Medium::close(streamSink);
+#if CRP_MODIFY
+  if (streamFramer != NULL) {
+    Medium::close(streamFramer); // FramedFilter destructor closes streamSource
+  } else {
+    Medium::close(streamSource);
+  }
+#else
   Medium::close(streamSource);
+#endif
 }

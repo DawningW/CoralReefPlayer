@@ -1,3 +1,7 @@
+#pragma once
+
+#include <cstddef>
+#include <utility>
 #include <vector>
 
 // 朴素的 KMP Matcher, 应该用AC自动机的:(
@@ -14,6 +18,8 @@ public:
     template <typename Ty>
     constexpr Matcher(Ty&& pattern) : pattern(std::forward<Ty>(pattern))
     {
+        if (this->pattern.empty())
+            return;
         f.resize(this->pattern.size() + 1);
         f[0] = f[1] = 0;
         for (size_t i = 1, j = 0; i < this->pattern.size(); i++)
@@ -36,6 +42,11 @@ public:
         while (index && c != this->pattern[index])
             index = f[index];
         index += (c == this->pattern[index]);
-        return index == this->pattern.size();
+        if (index == this->pattern.size())
+        {
+            index = f[index];
+            return true;
+        }
+        return false;
     }
 };

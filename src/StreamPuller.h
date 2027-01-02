@@ -1,7 +1,9 @@
 #pragma once
 
-#include <string>
+#include <atomic>
 #include <functional>
+#include <mutex>
+#include <string>
 #include "GroupsockHelper.hh"
 #include "BasicUsageEnvironment.hh"
 #include "RTSPClient.hh"
@@ -12,6 +14,10 @@
 #include "VideoDecoder.h"
 #include "AudioDecoder.h"
 #include "StreamSink.h"
+
+#ifndef __EMSCRIPTEN__
+namespace httplib { class Client; }
+#endif
 
 class StreamPuller
 {
@@ -34,7 +40,11 @@ public:
     void stop();
 
 private:
-    void start();
+    bool startLocked();
+    void signalStop();
+    EventTriggerId registerStopTrigger(TaskScheduler* sched);
+    void unregisterStopTrigger(TaskScheduler* sched, EventTriggerId trigger);
+    static void stopTriggerHandler(void* clientData);
     void runRTSP();
     void runSDP();
     void runRTP();
@@ -56,11 +66,30 @@ private:
     Protocol protocol;
     Option option;
     AsyncCallback<int, void*, void*> callback;
-    void *userData;
+    void* userData;
 
-    volatile char exit;
+    mutable CRPMutex apiMutex;
+    CRPCondVar stateCv;
+    CRPMutex controlMutex;
+    std::atomic<bool> stopRequested;
+    bool running;
+    bool stoppingInProgress;
     CRPThread thread;
-    Authenticator* authenticator;
+    CRPThreadId workerThreadId;
+
+    bool hasAuth;
+    std::string authUsername;
+    std::string authPassword;
+    bool authUseMD5;
+
+    char volatile watchExit;
+    char volatile watchAvailable; // for reading RTP socket (Live555 thread only)
+    TaskScheduler* activeScheduler;
+    EventTriggerId stopTrigger;
+    bool stopTriggerFired;
+#ifndef __EMSCRIPTEN__
+    httplib::Client* activeHttpClient;
+#endif
     TaskScheduler* scheduler;
     UsageEnvironment* environment;
     RTSPClient* rtspClient;
@@ -68,10 +97,11 @@ private:
     MediaSubsession* subsession;
     MediaSubsessionIterator* iter;
     MPEG2TransportStreamDemux* demuxer;
-    volatile char available; // for reading RTP socket
     TaskToken livenessCheckTask;
     VideoDecoder* videoDecoder;
     StreamSink::Callback videoCallback;
     AudioDecoder* audioDecoder;
     StreamSink::Callback audioCallback;
+    bool videoExtraDataSent;
+    bool audioExtraDataSent;
 };

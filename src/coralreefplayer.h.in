@@ -15,13 +15,15 @@ extern "C"
 
 #ifndef __EMSCRIPTEN__
 #if CRP_SHARED_LIB == 1
-#ifdef WIN32
+#if defined(_WIN32) || defined(WIN32)
 #ifdef CORALREEFPLAYER_EXPORTS
 #define CRP_DLL_EXPORT __declspec(dllexport)
 #else
 #define CRP_DLL_EXPORT __declspec(dllimport)
 #endif
-#else // UNIX
+#elif defined(__GNUC__) || defined(__clang__)
+#define CRP_DLL_EXPORT __attribute__((visibility("default")))
+#else
 #define CRP_DLL_EXPORT
 #endif
 #else // CRP_STATIC_LIB
@@ -125,14 +127,14 @@ union EventData
 typedef void* crp_handle;
 typedef void (*crp_callback)(int /* event */, void* /* data */, void* /* user_data */);
 
-CRP_DLL_EXPORT crp_handle crp_create();
+CRP_DLL_EXPORT crp_handle crp_create(void);
 CRP_DLL_EXPORT void crp_destroy(crp_handle handle);
 CRP_DLL_EXPORT void crp_auth(crp_handle handle, const char* username, const char* password, bool is_md5);
 CRP_DLL_EXPORT void crp_play(crp_handle handle, const char* url, struct Option* option, crp_callback callback, void* user_data);
 CRP_DLL_EXPORT void crp_replay(crp_handle handle);
 CRP_DLL_EXPORT void crp_stop(crp_handle handle);
-CRP_DLL_EXPORT int crp_version_code();
-CRP_DLL_EXPORT const char* crp_version_str();
+CRP_DLL_EXPORT int crp_version_code(void);
+CRP_DLL_EXPORT const char* crp_version_str(void);
 
 #ifdef __cplusplus
 }

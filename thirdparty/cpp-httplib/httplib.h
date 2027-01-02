@@ -1568,6 +1568,7 @@ protected:
   size_t socket_requests_in_flight_ = 0;
   std::thread::id socket_requests_are_from_thread_ = std::thread::id();
   bool socket_should_be_closed_when_request_is_done_ = false;
+  std::atomic<bool> stop_requested_{false};
 
   // Hostname-IP map
   std::map<std::string, std::string> addr_map_;
@@ -2447,7 +2448,8 @@ bool process_client_socket(
     time_t write_timeout_sec, time_t write_timeout_usec,
     time_t max_timeout_msec,
     std::chrono::time_point<std::chrono::steady_clock> start_time,
-    std::function<bool(Stream &)> callback);
+    std::function<bool(Stream &)> callback,
+    const std::atomic<bool> *stop_requested = nullptr);
 
 socket_t create_client_socket(const std::string &host, const std::string &ip,
                               int port, int address_family, bool tcp_nodelay,
@@ -3320,7 +3322,29 @@ inline int poll_wrapper(struct pollfd *fds, nfds_t nfds, int timeout) {
 }
 
 template <bool Read>
-inline ssize_t select_impl(socket_t sock, time_t sec, time_t usec) {
+inline ssize_t select_impl(socket_t sock, time_t sec, time_t usec,
+                           const std::atomic<bool> *stop_requested = nullptr) {
+#ifdef _WIN32
+  if (stop_requested) {
+    int64_t remaining =
+        static_cast<int64_t>(sec) * 1000 + static_cast<int64_t>(usec) / 1000;
+    if (remaining < 0) { remaining = 0; }
+    constexpr int64_t kSliceMs = 50;
+    while (true) {
+      if (stop_requested->load()) { return -1; }
+      struct pollfd pfd;
+      pfd.fd = sock;
+      pfd.events = (Read ? POLLIN : POLLOUT);
+      auto slice = static_cast<int>((std::min)(remaining, kSliceMs));
+      auto res = handle_EINTR([&]() { return poll_wrapper(&pfd, 1, slice); });
+      if (res != 0) { return res; }
+      remaining -= slice;
+      if (remaining <= 0) { return 0; }
+    }
+  }
+#else
+  (void)stop_requested;
+#endif
   struct pollfd pfd;
   pfd.fd = sock;
   pfd.events = (Read ? POLLIN : POLLOUT);
@@ -3330,12 +3354,14 @@ inline ssize_t select_impl(socket_t sock, time_t sec, time_t usec) {
   return handle_EINTR([&]() { return poll_wrapper(&pfd, 1, timeout); });
 }
 
-inline ssize_t select_read(socket_t sock, time_t sec, time_t usec) {
-  return select_impl<true>(sock, sec, usec);
+inline ssize_t select_read(socket_t sock, time_t sec, time_t usec,
+                           const std::atomic<bool> *stop_requested = nullptr) {
+  return select_impl<true>(sock, sec, usec, stop_requested);
 }
 
-inline ssize_t select_write(socket_t sock, time_t sec, time_t usec) {
-  return select_impl<false>(sock, sec, usec);
+inline ssize_t select_write(socket_t sock, time_t sec, time_t usec,
+                            const std::atomic<bool> *stop_requested = nullptr) {
+  return select_impl<false>(sock, sec, usec, stop_requested);
 }
 
 inline Error wait_until_socket_is_ready(socket_t sock, time_t sec,
@@ -3380,7 +3406,8 @@ public:
                time_t write_timeout_sec, time_t write_timeout_usec,
                time_t max_timeout_msec = 0,
                std::chrono::time_point<std::chrono::steady_clock> start_time =
-                   (std::chrono::steady_clock::time_point::min)());
+                   (std::chrono::steady_clock::time_point::min)(),
+               const std::atomic<bool> *stop_requested = nullptr);
   ~SocketStream() override;
 
   bool is_readable() const override;
@@ -3401,6 +3428,7 @@ private:
   time_t write_timeout_usec_;
   time_t max_timeout_msec_;
   const std::chrono::time_point<std::chrono::steady_clock> start_time_;
+  const std::atomic<bool> *stop_requested_ = nullptr;
 
   std::vector<char> read_buff_;
   size_t read_buff_off_ = 0;
@@ -3514,10 +3542,11 @@ inline bool process_client_socket(
     time_t write_timeout_sec, time_t write_timeout_usec,
     time_t max_timeout_msec,
     std::chrono::time_point<std::chrono::steady_clock> start_time,
-    std::function<bool(Stream &)> callback) {
+    std::function<bool(Stream &)> callback,
+    const std::atomic<bool> *stop_requested) {
   SocketStream strm(sock, read_timeout_sec, read_timeout_usec,
                     write_timeout_sec, write_timeout_usec, max_timeout_msec,
-                    start_time);
+                    start_time, stop_requested);
   return callback(strm);
 }
 
@@ -6182,12 +6211,14 @@ inline SocketStream::SocketStream(
     socket_t sock, time_t read_timeout_sec, time_t read_timeout_usec,
     time_t write_timeout_sec, time_t write_timeout_usec,
     time_t max_timeout_msec,
-    std::chrono::time_point<std::chrono::steady_clock> start_time)
+    std::chrono::time_point<std::chrono::steady_clock> start_time,
+    const std::atomic<bool> *stop_requested)
     : sock_(sock), read_timeout_sec_(read_timeout_sec),
       read_timeout_usec_(read_timeout_usec),
       write_timeout_sec_(write_timeout_sec),
       write_timeout_usec_(write_timeout_usec),
       max_timeout_msec_(max_timeout_msec), start_time_(start_time),
+      stop_requested_(stop_requested),
       read_buff_(read_buff_size_, 0) {}
 
 inline SocketStream::~SocketStream() = default;
@@ -6198,7 +6229,8 @@ inline bool SocketStream::is_readable() const {
 
 inline bool SocketStream::wait_readable() const {
   if (max_timeout_msec_ <= 0) {
-    return select_read(sock_, read_timeout_sec_, read_timeout_usec_) > 0;
+    return select_read(sock_, read_timeout_sec_, read_timeout_usec_,
+                       stop_requested_) > 0;
   }
 
   time_t read_timeout_sec;
@@ -6206,11 +6238,13 @@ inline bool SocketStream::wait_readable() const {
   calc_actual_timeout(max_timeout_msec_, duration(), read_timeout_sec_,
                       read_timeout_usec_, read_timeout_sec, read_timeout_usec);
 
-  return select_read(sock_, read_timeout_sec, read_timeout_usec) > 0;
+  return select_read(sock_, read_timeout_sec, read_timeout_usec,
+                     stop_requested_) > 0;
 }
 
 inline bool SocketStream::wait_writable() const {
-  return select_write(sock_, write_timeout_sec_, write_timeout_usec_) > 0 &&
+  return select_write(sock_, write_timeout_sec_, write_timeout_usec_,
+                      stop_requested_) > 0 &&
          is_socket_alive(sock_);
 }
 
@@ -7760,6 +7794,10 @@ inline bool ClientImpl::send(Request &req, Response &res, Error &error) {
 }
 
 inline bool ClientImpl::send_(Request &req, Response &res, Error &error) {
+  if (stop_requested_.load()) {
+    error = Error::Canceled;
+    return false;
+  }
   {
     std::lock_guard<std::mutex> guard(socket_mutex_);
 
@@ -8420,7 +8458,8 @@ inline bool ClientImpl::process_socket(
     std::function<bool(Stream &strm)> callback) {
   return detail::process_client_socket(
       socket.sock, read_timeout_sec_, read_timeout_usec_, write_timeout_sec_,
-      write_timeout_usec_, max_timeout_msec_, start_time, std::move(callback));
+      write_timeout_usec_, max_timeout_msec_, start_time, std::move(callback),
+      &stop_requested_);
 }
 
 inline bool ClientImpl::is_ssl() const { return false; }
@@ -9038,6 +9077,7 @@ inline Result ClientImpl::Options(const std::string &path,
 }
 
 inline void ClientImpl::stop() {
+  stop_requested_.store(true);
   std::lock_guard<std::mutex> guard(socket_mutex_);
 
   // If there is anything ongoing right now, the ONLY thread-safe thing we can
