@@ -1,6 +1,14 @@
+#include <atomic>
+#include <cinttypes>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
 #include <string>
 #include <functional>
-#include <stdio.h>
+#include <utility>
+#include <vector>
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
 #include <emscripten/html5.h>
@@ -12,8 +20,8 @@ extern "C"
 {
 #include "emft-pthread.h"
 }
-#include "emscripten_browser_clipboard.h"
 #endif
+#include "emscripten_browser_clipboard.h"
 #endif
 #include "SDL.h"
 #include "imgui.h"
@@ -32,12 +40,30 @@ extern "C"
 #define SDL_REFRESH_EVENT (SDL_USEREVENT + 1)
 #define SDL_REPLAY_EVENT (SDL_USEREVENT + 2)
 
+struct VideoFrame
+{
+    int width = 0;
+    int height = 0;
+    int format = 0;
+    uint64_t pts = 0;
+    int stride[4] = {};
+    std::vector<uint8_t> planes[4];
+};
+
 std::string url;
-Option option;
-crp_handle player;
-bool playing;
-uint64_t pts;
-SDL_TimerID timer;
+Option option = {};
+crp_handle player = nullptr;
+std::atomic<bool> playing{false};
+uint64_t pts = 0;
+SDL_AudioDeviceID audio_device = 0;
+
+std::mutex frame_mutex;
+VideoFrame staging_frame;
+bool frame_pending = false;
+
+std::mutex replay_timer_mutex;
+SDL_TimerID replay_timer = 0;
+uintptr_t replay_timer_gen = 0;
 
 #ifdef __EMSCRIPTEN__
 static std::function<void()> EmscriptenMainLoopFunc;
@@ -59,13 +85,15 @@ SDL_PixelFormatEnum GetPixelFormat(Format format)
         case CRP_BGR24:
             return SDL_PIXELFORMAT_BGR24;
         case CRP_ARGB32:
-            return SDL_PIXELFORMAT_ARGB8888;
+            return SDL_PIXELFORMAT_ARGB32;
         case CRP_RGBA32:
-            return SDL_PIXELFORMAT_RGBA8888;
+            return SDL_PIXELFORMAT_RGBA32;
         case CRP_ABGR32:
-            return SDL_PIXELFORMAT_ABGR8888;
+            return SDL_PIXELFORMAT_ABGR32;
         case CRP_BGRA32:
-            return SDL_PIXELFORMAT_BGRA8888;
+            return SDL_PIXELFORMAT_BGRA32;
+        default:
+            break;
     }
     return SDL_PIXELFORMAT_UNKNOWN;
 }
@@ -82,6 +110,8 @@ SDL_AudioFormat GetAudioFormat(Format format)
             return AUDIO_S32SYS;
         case CRP_F32:
             return AUDIO_F32SYS;
+        default:
+            break;
     }
     return AUDIO_S16SYS;
 }
@@ -129,42 +159,163 @@ bool BeginOverlay(const char* name, WindowLocation location, bool* p_open = null
     return ImGui::Begin(name, p_open, window_flags);
 }
 
+static void clear_pending_frame()
+{
+    {
+        std::lock_guard<std::mutex> lock(frame_mutex);
+        frame_pending = false;
+    }
+    SDL_FlushEvent(SDL_REFRESH_EVENT);
+}
+
+static void clear_audio_queue()
+{
+    if (option.enable_audio && audio_device >= 2)
+        SDL_ClearQueuedAudio(audio_device);
+}
+
+static Uint32 SDLCALL replay_timer_callback(Uint32 /*interval*/, void* param)
+{
+    const uintptr_t gen = reinterpret_cast<uintptr_t>(param);
+    bool should_push = false;
+    {
+        std::lock_guard<std::mutex> lock(replay_timer_mutex);
+        if (replay_timer != 0 && replay_timer_gen == gen)
+        {
+            replay_timer = 0;
+            should_push = true;
+        }
+    }
+    if (should_push)
+    {
+        SDL_Event event = {};
+        event.type = SDL_REPLAY_EVENT;
+        event.user.data1 = reinterpret_cast<void*>(gen);
+        SDL_PushEvent(&event);
+    }
+    return 0U;
+}
+
+static bool schedule_replay_timer()
+{
+    std::lock_guard<std::mutex> lock(replay_timer_mutex);
+    if (replay_timer != 0)
+        return false;
+    const uintptr_t gen = replay_timer_gen;
+    replay_timer = SDL_AddTimer(5000, replay_timer_callback, reinterpret_cast<void*>(gen));
+    if (replay_timer == 0)
+    {
+        printf("Could not schedule reconnect timer: %s\n", SDL_GetError());
+        return false;
+    }
+    return true;
+}
+
+static void cancel_replay_timer()
+{
+    SDL_TimerID timer = 0;
+    {
+        std::lock_guard<std::mutex> lock(replay_timer_mutex);
+        timer = replay_timer;
+        replay_timer = 0;
+        ++replay_timer_gen;
+    }
+    if (timer != 0)
+        SDL_RemoveTimer(timer);
+    SDL_FlushEvent(SDL_REPLAY_EVENT);
+}
+
+void stop_playback()
+{
+    cancel_replay_timer();
+    crp_stop(player);
+    cancel_replay_timer();
+    clear_pending_frame();
+    clear_audio_queue();
+}
+
 void play()
 {
-    if (playing)
-        crp_stop(player);
-    SDL_FlushEvent(SDL_REFRESH_EVENT);
-    crp_play(player, url.c_str(), &option, [](int ev, void* data, void* userdata)
+    cancel_replay_timer();
+    crp_stop(player);
+    cancel_replay_timer();
+    clear_pending_frame();
+    clear_audio_queue();
+    crp_play(player, url.c_str(), &option, [](int ev, void* data, void* /*userdata*/)
         {
-            if (ev == CRP_EV_NEW_FRAME || ev == CRP_EV_NEW_AUDIO)
+            if (ev == CRP_EV_NEW_FRAME)
             {
-                SDL_Event event = {};
-                event.type = SDL_REFRESH_EVENT;
-                event.user.data1 = (void*) (ev == CRP_EV_NEW_AUDIO);
-                event.user.data2 = data;
-                SDL_PushEvent(&event);
+                const Frame* frame = static_cast<const Frame*>(data);
+                if (frame && frame->width > 0 && frame->height > 0 && frame->data[0] != nullptr && frame->stride[0] > 0)
+                {
+                    bool should_push = false;
+                    {
+                        std::lock_guard<std::mutex> lock(frame_mutex);
+                        staging_frame.width = frame->width;
+                        staging_frame.height = frame->height;
+                        staging_frame.format = frame->format;
+                        staging_frame.pts = frame->pts;
+                        for (int i = 0; i < 4; ++i)
+                        {
+                            if (frame->data[i] != nullptr && frame->stride[i] > 0)
+                            {
+                                const int plane_height = (i == 0) ? frame->height : ((frame->height + 1) >> 1);
+                                const size_t plane_bytes = static_cast<size_t>(frame->stride[i]) * static_cast<size_t>(plane_height);
+                                staging_frame.stride[i] = frame->stride[i];
+                                staging_frame.planes[i].resize(plane_bytes);
+                                std::memcpy(staging_frame.planes[i].data(), frame->data[i], plane_bytes);
+                            }
+                            else
+                            {
+                                staging_frame.stride[i] = 0;
+                                staging_frame.planes[i].clear();
+                            }
+                        }
+                        if (!frame_pending)
+                        {
+                            frame_pending = true;
+                            should_push = true;
+                        }
+                    }
+                    if (should_push)
+                    {
+                        SDL_Event event = {};
+                        event.type = SDL_REFRESH_EVENT;
+                        if (SDL_PushEvent(&event) <= 0)
+                        {
+                            std::lock_guard<std::mutex> lock(frame_mutex);
+                            frame_pending = false;
+                        }
+                    }
+                }
+            }
+            else if (ev == CRP_EV_NEW_AUDIO)
+            {
+                const Frame* frame = static_cast<const Frame*>(data);
+                if (option.enable_audio && audio_device >= 2 && frame && frame->data[0] != nullptr && frame->stride[0] > 0)
+                {
+                    SDL_QueueAudio(audio_device, frame->data[0], static_cast<Uint32>(frame->stride[0]));
+                }
             }
             else if (ev == CRP_EV_ERROR)
             {
-                printf("An error has occurred, will reconnect after 5 seconds\n");
-                timer = SDL_AddTimer(5000, [](Uint32 interval, void* param)
-                    {
-                        SDL_Event event = {};
-                        event.type = SDL_REPLAY_EVENT;
-                        SDL_PushEvent(&event);
-                        return 0U;
-                    }, NULL);
+                if (schedule_replay_timer())
+                {
+                    printf("An error has occurred, will reconnect after 5 seconds\n");
+                }
             }
             else if (ev == CRP_EV_START)
             {
-                playing = true;
+                playing.store(true);
             }
             else if (ev == CRP_EV_PLAYING)
             {
+                cancel_replay_timer();
                 printf("Playing stream\n");
             }
             else if (ev == CRP_EV_END)
             {
+                cancel_replay_timer();
                 printf("The stream has reached its end\n");
                 SDL_Event event = {};
                 event.type = SDL_QUIT;
@@ -172,12 +323,17 @@ void play()
             }
             else if (ev == CRP_EV_STOP)
             {
-                playing = false;
+                playing.store(false);
+                clear_pending_frame();
+                clear_audio_queue();
             }
             else if (ev == CRP_EV_VIDEO_EXTRADATA || ev == CRP_EV_AUDIO_EXTRADATA)
             {
-                int size = ((const EventData*) data)->extra_data.size;
-                printf("Received %s extradata, size: %d bytes\n", ev == CRP_EV_VIDEO_EXTRADATA ? "video" : "audio", size);
+                if (data != nullptr)
+                {
+                    int size = static_cast<const EventData*>(data)->extra_data.size;
+                    printf("Received %s extradata, size: %d bytes\n", ev == CRP_EV_VIDEO_EXTRADATA ? "video" : "audio", size);
+                }
             }
         }, nullptr);
 }
@@ -206,15 +362,8 @@ void loop(SDL_Window* window)
         {
             if (ImGui::MenuItem("Play", "Ctrl+O"))
                 open_play_window = true;
-            if (ImGui::MenuItem("Stop", NULL, false, playing))
-            {
-                if (timer != 0)
-                {
-                    SDL_RemoveTimer(timer);
-                    timer = 0;
-                }
-                crp_stop(player);
-            }
+            if (ImGui::MenuItem("Stop", NULL, false, playing.load()))
+                stop_playback();
             ImGui::Separator();
             if (ImGui::MenuItem("Quit", "Alt+F4"))
             {
@@ -304,7 +453,7 @@ void loop(SDL_Window* window)
             ImGui::Text("Frame Info");
             ImGui::Separator();
             ImGui::Text("FPS: %.1f", io.Framerate);
-            ImGui::Text("PTS: %lu", pts);
+            ImGui::Text("PTS: %" PRIu64, pts);
         }
         ImGui::End();
     }
@@ -333,6 +482,7 @@ void process(cv::Mat &mat)
 
 static void parse_args(int argc, char* argv[], bool& fullscreen)
 {
+    (void) argc;
     const struct optparse_long longopts[] =
     {
         {"transport", 't', OPTPARSE_REQUIRED},
@@ -345,7 +495,7 @@ static void parse_args(int argc, char* argv[], bool& fullscreen)
         {"fullscreen", 'f', OPTPARSE_NONE},
         {"version", 0, OPTPARSE_NONE},
         {"help", 'h', OPTPARSE_NONE},
-        {0}
+        {0, 0, OPTPARSE_NONE}
     };
     const struct {
         const char* name;
@@ -392,7 +542,7 @@ static void parse_args(int argc, char* argv[], bool& fullscreen)
                 sscanf(parser.optarg, "%dx%d", &option.video.width, &option.video.height);
                 break;
             case 'd':
-                strncpy(option.video.hw_device, parser.optarg, sizeof(option.video.hw_device));
+                strncpy(option.video.hw_device, parser.optarg, sizeof(option.video.hw_device) - 1);
                 option.video.hw_device[sizeof(option.video.hw_device) - 1] = '\0';
                 break;
             case 'a':
@@ -471,7 +621,7 @@ int main(int argc, char* argv[])
     parse_args(argc, argv, fullscreen);
     int width = option.video.width;
     int height = option.video.height;
-    if (width == 0 && height == 0)
+    if (width <= 0 || height <= 0)
     {
         width = 1920;
         height = 1080;
@@ -482,48 +632,83 @@ int main(int argc, char* argv[])
     uint16_t readyState = 0;
 #endif
 
-    if (SDL_Init(SDL_INIT_TIMER | SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER))
+    Uint32 init_flags = SDL_INIT_TIMER | SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER;
+    if (option.enable_audio)
+        init_flags |= SDL_INIT_AUDIO;
+    if (SDL_Init(init_flags))
     {
         printf("Could not initialize SDL: %s\n", SDL_GetError());
         return -1;
     }
+
+    SDL_Window* window = nullptr;
+    SDL_Renderer* renderer = nullptr;
+    SDL_Texture* texture = nullptr;
+    int tex_width = 0;
+    int tex_height = 0;
+    Uint32 tex_format = SDL_PIXELFORMAT_UNKNOWN;
+
+    auto cleanup_sdl = [&]()
+    {
+        if (option.enable_audio && audio_device >= 2)
+        {
+            SDL_CloseAudioDevice(audio_device);
+            audio_device = 0;
+        }
+        if (texture)
+        {
+            SDL_DestroyTexture(texture);
+            texture = nullptr;
+        }
+        if (renderer)
+        {
+            SDL_DestroyRenderer(renderer);
+            renderer = nullptr;
+        }
+        if (window)
+        {
+            SDL_DestroyWindow(window);
+            window = nullptr;
+        }
+        SDL_Quit();
+    };
+
     SDL_SetHint(SDL_HINT_IME_SHOW_UI, "1");
     SDL_WindowFlags window_flags = (SDL_WindowFlags) (SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_OPENGL);
     if (fullscreen)
         window_flags = (SDL_WindowFlags) (window_flags | SDL_WINDOW_FULLSCREEN_DESKTOP);
-    SDL_Window* window = SDL_CreateWindow("CoralReefCam", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, width, height, window_flags);
+    window = SDL_CreateWindow("CoralReefCam", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, width, height, window_flags);
     if (!window)
     {
         printf("Could not create window: %s\n", SDL_GetError());
+        cleanup_sdl();
         return -1;
     }
-    SDL_Renderer* renderer = SDL_CreateRenderer(window, -1, 0);
+    renderer = SDL_CreateRenderer(window, -1, 0);
     if (!renderer)
     {
         printf("Could not create renderer: %s\n", SDL_GetError());
+        cleanup_sdl();
         return -1;
     }
-    Uint32 format = GetPixelFormat((Format) option.video.format);
-    SDL_Texture* texture = SDL_CreateTexture(renderer, format, SDL_TEXTUREACCESS_STREAMING, width, height);
-    if (!texture)
+    if (option.enable_audio)
     {
-        printf("Could not create texture: %s\n", SDL_GetError());
-        return -1;
+        SDL_AudioSpec wanted_spec = {};
+        wanted_spec.freq = option.audio.sample_rate;
+        wanted_spec.format = GetAudioFormat(static_cast<Format>(option.audio.format));
+        wanted_spec.channels = static_cast<Uint8>(option.audio.channels);
+        wanted_spec.silence = 0;
+        wanted_spec.samples = 1024;
+        wanted_spec.callback = NULL;
+        audio_device = SDL_OpenAudioDevice(NULL, 0, &wanted_spec, NULL, 0);
+        if (audio_device < 2)
+        {
+            printf("Could not open audio: %s\n", SDL_GetError());
+            cleanup_sdl();
+            return -1;
+        }
+        SDL_PauseAudioDevice(audio_device, 0);
     }
-    SDL_AudioSpec wanted_spec;
-    wanted_spec.freq = option.audio.sample_rate;
-    wanted_spec.format = GetAudioFormat((Format) option.audio.format);
-    wanted_spec.channels = option.audio.channels;
-    wanted_spec.silence = 0;
-    wanted_spec.samples = 1024;
-    wanted_spec.callback = NULL;
-    SDL_AudioDeviceID device_id = SDL_OpenAudioDevice(NULL, 0, &wanted_spec, NULL, 0);
-    if (device_id < 2)
-    {
-        printf("Could not open audio: %s\n", SDL_GetError());
-        return -1;
-    }
-    SDL_PauseAudioDevice(device_id, 0);
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -542,12 +727,12 @@ int main(int argc, char* argv[])
     static std::string clipboardContent;
     static bool simulatedPaste = false;
     ImGuiPlatformIO& pio = ImGui::GetPlatformIO();
-    pio.Platform_SetClipboardTextFn = [](ImGuiContext* ctx, const char* text)
+    pio.Platform_SetClipboardTextFn = [](ImGuiContext* /*ctx*/, const char* text)
     {
         clipboardContent = text;
         emscripten_browser_clipboard::copy(clipboardContent);
     };
-    pio.Platform_GetClipboardTextFn = [](ImGuiContext* ctx)
+    pio.Platform_GetClipboardTextFn = [](ImGuiContext* /*ctx*/)
     {
         return clipboardContent.c_str();
     };
@@ -558,7 +743,7 @@ int main(int argc, char* argv[])
                 event.stopImmediatePropagation();
         }, true);
     });
-    emscripten_browser_clipboard::paste([](std::string&& paste_data, void* callback_data)
+    emscripten_browser_clipboard::paste([](std::string&& paste_data, void* /*callback_data*/)
     {
         clipboardContent = std::move(paste_data);
         ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl, true);
@@ -571,8 +756,11 @@ int main(int argc, char* argv[])
     if (!url.empty())
         play();
 
+    constexpr Uint64 IDLE_FRAME_INTERVAL_MS = 1000 / IDLE_FPS;
     bool is_running = true;
     bool has_frame = false;
+    bool first_frame = true;
+    VideoFrame render_frame;
     Uint64 last_time = SDL_GetTicks64();
 #ifdef __EMSCRIPTEN__
     io.IniFilename = nullptr;
@@ -590,63 +778,147 @@ int main(int argc, char* argv[])
 #ifndef __EMSCRIPTEN_PTHREADS__
         emfiber_pthread_yield();
 #endif
-#endif
+        bool force_update = first_frame;
+        first_frame = false;
+        int wait_ms = 0;
+#else
+        bool force_update = first_frame;
+        first_frame = false;
 
-        bool force_update = false;
+        Uint64 now = SDL_GetTicks64();
+        Uint64 elapsed = now - last_time;
+        int wait_ms = (force_update || elapsed >= IDLE_FRAME_INTERVAL_MS)
+            ? 0
+            : static_cast<int>(IDLE_FRAME_INTERVAL_MS - elapsed);
+#endif
         SDL_Event event;
-        while (SDL_PollEvent(&event))
+        bool have_event = (wait_ms > 0)
+            ? (SDL_WaitEventTimeout(&event, wait_ms) != 0)
+            : (SDL_PollEvent(&event) != 0);
+        while (have_event)
         {
             ImGui_ImplSDL2_ProcessEvent(&event);
             if (event.type == SDL_REFRESH_EVENT)
             {
-                if (!playing)
-                    continue;
-
-                bool is_audio = (bool) event.user.data1;
-                Frame* frame = (Frame*) event.user.data2;
-                if (!is_audio)
+                bool got_frame = false;
                 {
-                    if (format == SDL_PIXELFORMAT_IYUV)
+                    std::lock_guard<std::mutex> lock(frame_mutex);
+                    if (frame_pending)
                     {
-                        SDL_UpdateYUVTexture(texture, NULL, frame->data[0], frame->stride[0],
-                            frame->data[1], frame->stride[1], frame->data[2], frame->stride[2]);
+                        frame_pending = false;
+                        if (playing.load())
+                        {
+                            std::swap(render_frame, staging_frame);
+                            got_frame = true;
+                        }
                     }
-                    else if (format == SDL_PIXELFORMAT_NV12 || format == SDL_PIXELFORMAT_NV21)
-                    {
-                        SDL_UpdateNVTexture(texture, NULL, frame->data[0], frame->stride[0],
-                            frame->data[1], frame->stride[1]);
-                    }
-                    else
-                    {
-#if ENABLE_OPENCV
-                        cv::Mat mat(cv::Size(frame->width, frame->height), CV_8UC3);
-                        mat.data = (uchar*)frame->data[0];
-                        process(mat);
-#endif
-                        SDL_UpdateTexture(texture, NULL, frame->data[0], frame->stride[0]);
-                    }
-                    pts = frame->pts;
-                    has_frame = true;
-                    force_update = true;
                 }
-                else
+                if (got_frame && render_frame.width > 0 && render_frame.height > 0)
                 {
-                    SDL_QueueAudio(device_id, frame->data[0], frame->stride[0]);
+                    const Uint32 frame_format = GetPixelFormat(static_cast<Format>(render_frame.format));
+                    if (frame_format != SDL_PIXELFORMAT_UNKNOWN)
+                    {
+                        if (!texture || render_frame.width != tex_width || render_frame.height != tex_height || frame_format != tex_format)
+                        {
+                            if (texture)
+                            {
+                                SDL_DestroyTexture(texture);
+                                texture = nullptr;
+                                tex_width = 0;
+                                tex_height = 0;
+                                tex_format = SDL_PIXELFORMAT_UNKNOWN;
+                            }
+                            texture = SDL_CreateTexture(renderer, frame_format, SDL_TEXTUREACCESS_STREAMING, render_frame.width, render_frame.height);
+                            if (!texture)
+                            {
+                                printf("Could not create texture: %s\n", SDL_GetError());
+                                has_frame = false;
+                            }
+                            else
+                            {
+                                tex_width = render_frame.width;
+                                tex_height = render_frame.height;
+                                tex_format = frame_format;
+                            }
+                        }
+
+                        if (texture)
+                        {
+                            bool updated = false;
+                            if (frame_format == SDL_PIXELFORMAT_IYUV)
+                            {
+                                if (!render_frame.planes[0].empty() && !render_frame.planes[1].empty() && !render_frame.planes[2].empty())
+                                {
+                                    updated = (SDL_UpdateYUVTexture(texture, NULL,
+                                        render_frame.planes[0].data(), render_frame.stride[0],
+                                        render_frame.planes[1].data(), render_frame.stride[1],
+                                        render_frame.planes[2].data(), render_frame.stride[2]) == 0);
+                                }
+                            }
+                            else if (frame_format == SDL_PIXELFORMAT_NV12 || frame_format == SDL_PIXELFORMAT_NV21)
+                            {
+                                if (!render_frame.planes[0].empty() && !render_frame.planes[1].empty())
+                                {
+                                    updated = (SDL_UpdateNVTexture(texture, NULL,
+                                        render_frame.planes[0].data(), render_frame.stride[0],
+                                        render_frame.planes[1].data(), render_frame.stride[1]) == 0);
+                                }
+                            }
+                            else
+                            {
+                                if (!render_frame.planes[0].empty())
+                                {
+#if ENABLE_OPENCV
+                                    int cv_type = (render_frame.format == CRP_RGB24 || render_frame.format == CRP_BGR24) ? CV_8UC3 : CV_8UC4;
+                                    cv::Mat mat(render_frame.height, render_frame.width, cv_type,
+                                        render_frame.planes[0].data(), static_cast<size_t>(render_frame.stride[0]));
+                                    process(mat);
+#endif
+                                    updated = (SDL_UpdateTexture(texture, NULL, render_frame.planes[0].data(), render_frame.stride[0]) == 0);
+                                }
+                            }
+
+                            if (updated)
+                            {
+                                pts = render_frame.pts;
+                                has_frame = true;
+                                force_update = true;
+                            }
+                        }
+                    }
                 }
             }
             else if (event.type == SDL_REPLAY_EVENT)
             {
-                crp_replay(player);
+                const uintptr_t gen = reinterpret_cast<uintptr_t>(event.user.data1);
+                bool valid = false;
+                {
+                    std::lock_guard<std::mutex> lock(replay_timer_mutex);
+                    valid = (gen == replay_timer_gen);
+                }
+                if (valid)
+                {
+                    cancel_replay_timer();
+                    clear_pending_frame();
+                    clear_audio_queue();
+                    crp_replay(player);
+                }
             }
             else if (event.type == SDL_QUIT)
             {
                 is_running = false;
                 break;
             }
+            have_event = (SDL_PollEvent(&event) != 0);
         }
 
+#ifndef __EMSCRIPTEN__
+        if (!is_running)
+            break;
+#endif
+
         Uint64 current_time = SDL_GetTicks64();
-        if (!force_update && current_time - last_time < 1000 / IDLE_FPS)
+        if (!force_update && current_time - last_time < IDLE_FRAME_INTERVAL_MS)
         {
             continue;
         }
@@ -665,7 +937,7 @@ int main(int argc, char* argv[])
 #endif
         SDL_RenderSetScale(renderer, io.DisplayFramebufferScale.x, io.DisplayFramebufferScale.y);
         SDL_RenderClear(renderer);
-        if (has_frame)
+        if (has_frame && texture)
             SDL_RenderCopy(renderer, texture, NULL, NULL);
         ImGui_ImplSDLRenderer2_RenderDrawData(ImGui::GetDrawData(), renderer);
         SDL_RenderPresent(renderer);
@@ -675,12 +947,16 @@ int main(int argc, char* argv[])
     emscripten_set_main_loop(EmscriptenMainLoop, 0, true);
 #endif
 
+    cancel_replay_timer();
     crp_destroy(player);
+    player = nullptr;
+    cancel_replay_timer();
+    clear_pending_frame();
     ImGui_ImplSDLRenderer2_Shutdown();
     ImGui_ImplSDL2_Shutdown();
     ImPlot::DestroyContext();
     ImGui::DestroyContext();
-    SDL_Quit();
+    cleanup_sdl();
 
     return 0;
 }
