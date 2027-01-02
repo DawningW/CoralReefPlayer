@@ -27,10 +27,20 @@
         ['OS != "win"', {
             'libraries+': [ '-L@CRP_LIBRARY_DIR@' ]
         }],
+        ['OS == "linux"', {
+            'ldflags+': [
+              '-Wl,-rpath,\\$$ORIGIN/..',
+              '-Wl,-rpath,\\$$ORIGIN/../../prebuilds'
+            ]
+        }],
         ['OS == "mac"', {
             'cflags+': [ '-fvisibility=hidden' ],
             'xcode_settings': {
               'GCC_SYMBOLS_PRIVATE_EXTERN': 'YES', # -fvisibility=hidden
+              'LD_RUNPATH_SEARCH_PATHS': [
+                '@loader_path/..',
+                '@loader_path/../../prebuilds'
+              ]
             }
         }]
       ]

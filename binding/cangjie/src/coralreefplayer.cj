@@ -1,6 +1,7 @@
 package coralreefplayer_cj
 
 import std.collection.HashMap
+import std.sync.Mutex
 
 @C
 struct COption {
@@ -107,9 +108,13 @@ public enum Data {
 }
 
 private let callbacks = HashMap<UIntNative, (Int32, Data) -> Unit>()
+private let callbacksMutex = Mutex()
 
 foreign func memcpy(dest: CPointer<Byte>, src: CPointer<Byte>, n: Int64): CPointer<Byte>
 private func c_arr_copy(ptr: CPointer<UInt8>, size: Int64): Array<Byte> {
+    if (ptr.isNull() || size <= 0) {
+        return Array<Byte>()
+    }
     let arr = Array<Byte>(size, repeat: 0)
     unsafe {
         let ptrHandle: CPointerHandle<Byte> = acquireArrayRawData(arr)
@@ -119,33 +124,52 @@ private func c_arr_copy(ptr: CPointer<UInt8>, size: Int64): Array<Byte> {
     return arr
 }
 
+private func planeSize(stride: Int32, height: Int32, div: Int64): Int64 {
+    if (stride <= 0 || height <= 0) {
+        return 0
+    }
+    return Int64(stride) * (Int64(height) / div)
+}
+
 @C
-private func cj_callback(event: Int32, data: CPointer<Unit>, user_data: CPointer<Unit>) {
-    let callback = callbacks.get(user_data.toUIntNative()).getOrThrow()
+private func cj_callback(event: Int32, data: CPointer<Unit>, user_data: CPointer<Unit>): Unit {
+    let callbackOpt = synchronized(callbacksMutex) {
+        callbacks.get(user_data.toUIntNative())
+    }
+    let callback = match (callbackOpt) {
+        case Some(cb) => cb
+        case None => return
+    }
     if (event == EVENT_NEW_FRAME) {
+        if (data.isNull()) {
+            return
+        }
         let cFrame = unsafe { CPointer<CFrame>(data).read() }
         let frame = Frame(
             width: cFrame.width,
             height: cFrame.height,
             format: cFrame.format,
             data: [
-                c_arr_copy(cFrame.data[0], Int64(cFrame.stride[0] * cFrame.height)),
-                c_arr_copy(cFrame.data[1], Int64(cFrame.stride[1] * (cFrame.height / 2))),
-                c_arr_copy(cFrame.data[2], Int64(cFrame.stride[2] * (cFrame.height / 2))),
-                c_arr_copy(cFrame.data[3], Int64(cFrame.stride[3] * (cFrame.height / 2)))
+                c_arr_copy(cFrame.data[0], planeSize(cFrame.stride[0], cFrame.height, 1)),
+                c_arr_copy(cFrame.data[1], planeSize(cFrame.stride[1], cFrame.height, 2)),
+                c_arr_copy(cFrame.data[2], planeSize(cFrame.stride[2], cFrame.height, 2)),
+                c_arr_copy(cFrame.data[3], planeSize(cFrame.stride[3], cFrame.height, 2))
             ],
             stride: [cFrame.stride[0], cFrame.stride[1], cFrame.stride[2], cFrame.stride[3]],
             pts: cFrame.pts
         )
         callback(event, Data.FrameData(frame))
     } else if (event == EVENT_NEW_AUDIO) {
+        if (data.isNull()) {
+            return
+        }
         let cFrame = unsafe { CPointer<CFrame>(data).read() }
         let frame = Frame(
             sampleRate: cFrame.width,
             channels: cFrame.height,
             format: cFrame.format,
             data: [
-                c_arr_copy(cFrame.data[0], Int64(cFrame.stride[0] * cFrame.height)),
+                c_arr_copy(cFrame.data[0], Int64(cFrame.stride[0])),
                 Array(),
                 Array(),
                 Array()
@@ -155,6 +179,9 @@ private func cj_callback(event: Int32, data: CPointer<Unit>, user_data: CPointer
         )
         callback(event, Data.FrameData(frame))
     } else if (event == EVENT_VIDEO_EXTRADATA || event == EVENT_AUDIO_EXTRADATA) {
+        if (data.isNull()) {
+            return
+        }
         let cExtraData = unsafe { CPointer<CExtraData>(data).read() }
         let extraData = c_arr_copy(cExtraData.data, Int64(cExtraData.size))
         callback(event, Data.ExtraData(extraData))
@@ -171,12 +198,21 @@ public class CoralReefPlayer {
     }
 
     public func release(): Unit {
-        unsafe { crp_destroy(this.handle) }
-        callbacks.remove(this.handle.toUIntNative())
+        if (this.handle.isNull()) {
+            return
+        }
+        let h = this.handle
         this.handle = CPointer()
+        unsafe { crp_destroy(h) }
+        synchronized(callbacksMutex) {
+            let _ = callbacks.remove(h.toUIntNative())
+        }
     }
 
     public func auth(username: String, password: String, isMD5!: Bool = false): Unit {
+        if (this.handle.isNull()) {
+            return
+        }
         unsafe {
             let cUsername = LibC.mallocCString(username)
             let cPassword = LibC.mallocCString(password)
@@ -187,6 +223,13 @@ public class CoralReefPlayer {
     }
 
     public func play(url: String, option: Options, callback: (Int32, Data) -> Unit): Unit {
+        if (this.handle.isNull()) {
+            return
+        }
+        unsafe { crp_stop(this.handle) }
+        synchronized(callbacksMutex) {
+            let _ = callbacks.add(this.handle.toUIntNative(), callback)
+        }
         unsafe {
             let cUrl = LibC.mallocCString(url)
             var cOption = COption()
@@ -202,17 +245,22 @@ public class CoralReefPlayer {
             cOption.audio_channels = option.channels
             cOption.audio_format = option.audioFormat
             cOption.timeout = option.timeout
-            callbacks.add(this.handle.toUIntNative(), callback)
             crp_play(this.handle, cUrl, inout cOption, cj_callback, this.handle)
             LibC.free(cUrl)
         }
     }
 
     public func replay(): Unit {
+        if (this.handle.isNull()) {
+            return
+        }
         unsafe { crp_replay(this.handle) }
     }
 
     public func stop(): Unit {
+        if (this.handle.isNull()) {
+            return
+        }
         unsafe { crp_stop(this.handle) }
     }
 }

@@ -1,4 +1,4 @@
-use ::std::os::raw::{c_char, c_int, c_uchar, c_uint, c_longlong, c_ulonglong, c_void};
+use ::std::os::raw::{c_char, c_int, c_uchar, c_longlong, c_ulonglong, c_void};
 use ::std::ffi::{CStr, CString};
 
 #[repr(C)]
@@ -21,7 +21,7 @@ struct COption {
 struct CFrame {
     width: c_int,
     height: c_int,
-    format: c_uint,
+    format: c_int,
     data: [*mut c_uchar; 4usize],
     stride: [c_int; 4usize],
     pts: c_ulonglong,
@@ -50,34 +50,70 @@ extern "C" {
     fn crp_version_str() -> *const c_char;
 }
 
+#[repr(i32)]
 #[derive(PartialEq, Clone, Copy, Default)]
 pub enum Transport {
     #[default]
-    UDP,
-    TCP,
+    UDP = 0,
+    TCP = 1,
 }
 
+#[repr(i32)]
 #[derive(PartialEq, Clone, Copy, Default)]
 pub enum VideoFormat {
     #[default]
-    YUV420P,
-    NV12,
-    NV21,
-    RGB24,
-    BGR24,
-    ARGB32,
-    RGBA32,
-    ABGR32,
-    BGRA32,
+    YUV420P = 0,
+    NV12 = 1,
+    NV21 = 2,
+    RGB24 = 3,
+    BGR24 = 4,
+    ARGB32 = 5,
+    RGBA32 = 6,
+    ABGR32 = 7,
+    BGRA32 = 8,
 }
 
+impl TryFrom<c_int> for VideoFormat {
+    type Error = ();
+
+    fn try_from(value: c_int) -> Result<Self, ()> {
+        match value {
+            0 => Ok(VideoFormat::YUV420P),
+            1 => Ok(VideoFormat::NV12),
+            2 => Ok(VideoFormat::NV21),
+            3 => Ok(VideoFormat::RGB24),
+            4 => Ok(VideoFormat::BGR24),
+            5 => Ok(VideoFormat::ARGB32),
+            6 => Ok(VideoFormat::RGBA32),
+            7 => Ok(VideoFormat::ABGR32),
+            8 => Ok(VideoFormat::BGRA32),
+            _ => Err(()),
+        }
+    }
+}
+
+#[repr(i32)]
 #[derive(PartialEq, Clone, Copy, Default)]
 pub enum AudioFormat {
     #[default]
-    U8,
-	S16,
-	S32,
-	F32,
+    U8 = 0,
+    S16 = 1,
+    S32 = 2,
+    F32 = 3,
+}
+
+impl TryFrom<c_int> for AudioFormat {
+    type Error = ();
+
+    fn try_from(value: c_int) -> Result<Self, ()> {
+        match value {
+            0 => Ok(AudioFormat::U8),
+            1 => Ok(AudioFormat::S16),
+            2 => Ok(AudioFormat::S32),
+            3 => Ok(AudioFormat::F32),
+            _ => Err(()),
+        }
+    }
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -86,17 +122,37 @@ pub enum Format {
     Audio(AudioFormat),
 }
 
+#[repr(i32)]
 #[derive(PartialEq, Clone, Copy)]
 pub enum Event {
-    NewFrame,
-    Error,
-    Start,
-    Playing,
-    End,
-    Stop,
-    NewAudio,
-    VideoExtraData,
-    AudioExtraData,
+    NewFrame = 0,
+    Error = 1,
+    Start = 2,
+    Playing = 3,
+    End = 4,
+    Stop = 5,
+    NewAudio = 6,
+    VideoExtraData = 7,
+    AudioExtraData = 8,
+}
+
+impl TryFrom<c_int> for Event {
+    type Error = ();
+
+    fn try_from(value: c_int) -> Result<Self, ()> {
+        match value {
+            0 => Ok(Event::NewFrame),
+            1 => Ok(Event::Error),
+            2 => Ok(Event::Start),
+            3 => Ok(Event::Playing),
+            4 => Ok(Event::End),
+            5 => Ok(Event::Stop),
+            6 => Ok(Event::NewAudio),
+            7 => Ok(Event::VideoExtraData),
+            8 => Ok(Event::AudioExtraData),
+            _ => Err(()),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -130,65 +186,112 @@ pub enum Data {
     ExtraData(Box<[u8]>),
 }
 
+type CallbackFn = Box<dyn Fn(Event, Data) + Send + Sync>;
+
 pub struct Player {
     handle: crp_handle,
-    callback: Box<dyn Fn(Event, Data)>,
+    callback_ptr: *mut CallbackFn,
 }
 
-macro_rules! c_arr_copy {
-    ($ptr:expr, $size:expr) => {
-        if $ptr.is_null() || $size == 0 {
-            Box::new([])
-        } else {
-            unsafe { ::std::slice::from_raw_parts($ptr, $size) }.to_vec().into_boxed_slice()
-        }
-    };
+fn copy_c_bytes(ptr: *const c_uchar, size: isize) -> Box<[u8]> {
+    if ptr.is_null() || size <= 0 {
+        Box::new([])
+    } else {
+        unsafe { ::std::slice::from_raw_parts(ptr, size as usize) }
+            .to_vec()
+            .into_boxed_slice()
+    }
+}
+
+fn plane_byte_size(stride: c_int, height: c_int, div: c_int) -> isize {
+    if stride <= 0 || height <= 0 {
+        return 0;
+    }
+    let plane_height = (height as isize) / (div as isize);
+    (stride as isize).checked_mul(plane_height).unwrap_or(0)
 }
 
 extern "C" fn rust_callback(event: c_int, data: *mut c_void, user_data: *mut c_void) {
-    let player = unsafe { &*(user_data as *mut Player) };
-    let ee = unsafe { ::std::mem::transmute::<_, Event>(event as i8) };
-    if ee == Event::NewFrame {
-        let cframe = unsafe { &*(data as *const CFrame) };
-        let frame = Frame {
-            width: cframe.width,
-            height: cframe.height,
-            sample_rate: 0,
-            channels: 0,
-            format: Format::Video(unsafe { ::std::mem::transmute::<_, VideoFormat>(cframe.format as i8) }),
-            data: [
-                c_arr_copy!(cframe.data[0], (cframe.stride[0] * cframe.height) as usize),
-                c_arr_copy!(cframe.data[1], (cframe.stride[1] * cframe.height / 2) as usize),
-                c_arr_copy!(cframe.data[2], (cframe.stride[2] * cframe.height / 2) as usize),
-                c_arr_copy!(cframe.data[3], (cframe.stride[3] * cframe.height / 2) as usize),
-            ],
-            stride: cframe.stride,
-            pts: cframe.pts,
+    if user_data.is_null() {
+        return;
+    }
+    let _ = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+        let callback = unsafe { &*(user_data as *const CallbackFn) };
+        let ee = match Event::try_from(event) {
+            Ok(ev) => ev,
+            Err(()) => return,
         };
-        (*player.callback)(ee, Data::Frame(frame));
-    } else if ee == Event::NewAudio {
-        let cframe = unsafe { &*(data as *const CFrame) };
-        let frame = Frame {
-            width: 0,
-            height: 0,
-            sample_rate: cframe.width,
-            channels: cframe.height,
-            format: Format::Audio(unsafe { ::std::mem::transmute::<_, AudioFormat>(cframe.format as i8) }),
-            data: [
-                c_arr_copy!(cframe.data[0], cframe.stride[0] as usize),
-                Box::new([]),
-                Box::new([]),
-                Box::new([]),
-            ],
-            stride: cframe.stride,
-            pts: cframe.pts,
-        };
-        (*player.callback)(ee, Data::Frame(frame));
-    } else if ee == Event::VideoExtraData || ee == Event::AudioExtraData {
-        let ced = unsafe { &*(data as *const CExtraData) };
-        (*player.callback)(ee, Data::ExtraData(c_arr_copy!(ced.data, ced.size as usize)));
-    } else {
-        (*player.callback)(ee, Data::EventCode(data as i64));
+        if ee == Event::NewFrame {
+            if data.is_null() {
+                return;
+            }
+            let cframe = unsafe { &*(data as *const CFrame) };
+            let fmt = match VideoFormat::try_from(cframe.format) {
+                Ok(f) => f,
+                Err(()) => return,
+            };
+            let frame = Frame {
+                width: cframe.width,
+                height: cframe.height,
+                sample_rate: 0,
+                channels: 0,
+                format: Format::Video(fmt),
+                data: [
+                    copy_c_bytes(cframe.data[0], plane_byte_size(cframe.stride[0], cframe.height, 1)),
+                    copy_c_bytes(cframe.data[1], plane_byte_size(cframe.stride[1], cframe.height, 2)),
+                    copy_c_bytes(cframe.data[2], plane_byte_size(cframe.stride[2], cframe.height, 2)),
+                    copy_c_bytes(cframe.data[3], plane_byte_size(cframe.stride[3], cframe.height, 2)),
+                ],
+                stride: cframe.stride,
+                pts: cframe.pts,
+            };
+            callback(ee, Data::Frame(frame));
+        } else if ee == Event::NewAudio {
+            if data.is_null() {
+                return;
+            }
+            let cframe = unsafe { &*(data as *const CFrame) };
+            let fmt = match AudioFormat::try_from(cframe.format) {
+                Ok(f) => f,
+                Err(()) => return,
+            };
+            let frame = Frame {
+                width: 0,
+                height: 0,
+                sample_rate: cframe.width,
+                channels: cframe.height,
+                format: Format::Audio(fmt),
+                data: [
+                    copy_c_bytes(cframe.data[0], cframe.stride[0] as isize),
+                    Box::new([]),
+                    Box::new([]),
+                    Box::new([]),
+                ],
+                stride: cframe.stride,
+                pts: cframe.pts,
+            };
+            callback(ee, Data::Frame(frame));
+        } else if ee == Event::VideoExtraData || ee == Event::AudioExtraData {
+            if data.is_null() {
+                return;
+            }
+            let ced = unsafe { &*(data as *const CExtraData) };
+            callback(ee, Data::ExtraData(copy_c_bytes(ced.data, ced.size as isize)));
+        } else {
+            callback(ee, Data::EventCode(data as isize as i64));
+        }
+    }));
+}
+
+impl Default for Player {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.destroy();
     }
 }
 
@@ -196,56 +299,88 @@ impl Player {
     pub fn new() -> Player {
         Player {
             handle: unsafe { crp_create() },
-            callback: Box::new(|_, _| {}),
+            callback_ptr: ::std::ptr::null_mut(),
         }
     }
 
     pub fn destroy(&mut self) {
-        unsafe { crp_destroy(self.handle) }
-        self.handle = ::std::ptr::null_mut();
-        self.callback = Box::new(|_, _| {});
+        let handle = ::std::mem::replace(&mut self.handle, ::std::ptr::null_mut());
+        if !handle.is_null() {
+            unsafe { crp_destroy(handle) };
+        }
+        let ptr = ::std::mem::replace(&mut self.callback_ptr, ::std::ptr::null_mut());
+        if !ptr.is_null() {
+            unsafe { drop(Box::from_raw(ptr)) };
+        }
     }
 
     pub fn auth(&self, username: &str, password: &str, is_md5: bool) {
+        if self.handle.is_null() {
+            return;
+        }
         let username = CString::new(username).unwrap();
         let password = CString::new(password).unwrap();
         unsafe { crp_auth(self.handle, username.as_ptr(), password.as_ptr(), is_md5) }
     }
 
-    pub fn play<F>(&mut self, url: &str, option: &Option, callback: F) where
-        F: Fn(Event, Data) + 'static {
+    pub fn play<F>(&mut self, url: &str, option: &Option, callback: F)
+    where
+        F: Fn(Event, Data) + Send + Sync + 'static,
+    {
+        if self.handle.is_null() {
+            return;
+        }
         let url = CString::new(url).unwrap();
         let mut opt = COption {
-            transport: option.transport as i32,
+            transport: option.transport as c_int,
             video_width: option.width,
             video_height: option.height,
-            video_format: option.video_format as i32,
+            video_format: option.video_format as c_int,
             hw_device: {
-                let mut hw_device = [0; 32];
-                let len = option.hw_device.len().min(hw_device.len());
+                let mut hw_device = [0 as c_char; 32];
+                let bytes = option.hw_device.as_bytes();
+                let len = bytes.len().min(hw_device.len() - 1);
                 for i in 0..len {
-                    hw_device[i] = option.hw_device.as_bytes()[i] as i8;
+                    hw_device[i] = bytes[i] as c_char;
                 }
                 hw_device
             },
             enable_audio: option.enable_audio,
             audio_sample_rate: option.sample_rate,
             audio_channels: option.channels,
-            audio_format: option.audio_format as i32,
+            audio_format: option.audio_format as c_int,
             timeout: option.timeout,
         };
-        self.callback = Box::new(callback);
+        unsafe { crp_stop(self.handle) };
+        let ptr = ::std::mem::replace(&mut self.callback_ptr, ::std::ptr::null_mut());
+        if !ptr.is_null() {
+            unsafe { drop(Box::from_raw(ptr)) };
+        }
+        let boxed: Box<CallbackFn> = Box::new(Box::new(callback));
+        let cb_ptr = Box::into_raw(boxed);
+        self.callback_ptr = cb_ptr;
         unsafe {
-            let user_data = self as *mut Player as *mut c_void;
-            crp_play(self.handle, url.as_ptr(), &mut opt as *mut COption, rust_callback, user_data);
+            crp_play(
+                self.handle,
+                url.as_ptr(),
+                &mut opt as *mut COption,
+                rust_callback,
+                cb_ptr as *mut c_void,
+            );
         }
     }
 
     pub fn replay(&self) {
+        if self.handle.is_null() {
+            return;
+        }
         unsafe { crp_replay(self.handle) }
     }
 
     pub fn stop(&self) {
+        if self.handle.is_null() {
+            return;
+        }
         unsafe { crp_stop(self.handle) }
     }
 }

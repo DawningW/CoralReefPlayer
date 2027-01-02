@@ -75,68 +75,125 @@ public struct Frame {
     public var pts: UInt64
 }
 
+private final class CallbackBox {
+    private let lock = NSLock()
+    private var isActive = true
+    private var callback: (Event, Any) -> Void = { _, _ in }
+
+    func setCallback(_ cb: @escaping (Event, Any) -> Void) {
+        lock.lock()
+        callback = cb
+        isActive = true
+        lock.unlock()
+    }
+
+    func deactivate() {
+        lock.lock()
+        isActive = false
+        callback = { _, _ in }
+        lock.unlock()
+    }
+
+    func invoke(_ event: Event, _ data: Any) {
+        lock.lock()
+        let active = isActive
+        let cb = callback
+        lock.unlock()
+        if active {
+            cb(event, data)
+        }
+    }
+}
+
+private func makeBufferPointer(_ ptr: UnsafeMutablePointer<UInt8>?, count: Int) -> UnsafeBufferPointer<UInt8> {
+    guard let ptr = ptr, count > 0 else {
+        return UnsafeBufferPointer(start: nil, count: 0)
+    }
+    return UnsafeBufferPointer(start: ptr, count: count)
+}
+
 private func swift_callback(event: Int32, data: UnsafeMutableRawPointer?, userData: UnsafeMutableRawPointer?) {
-    let player = Unmanaged<Player>.fromOpaque(userData!).takeUnretainedValue()
-    let ee = Event(rawValue: event)!
+    guard let userData = userData, let ee = Event(rawValue: event) else {
+        return
+    }
+    let box = Unmanaged<CallbackBox>.fromOpaque(userData).takeUnretainedValue()
     if ee == Event.NEW_FRAME {
-        let cframe = data!.bindMemory(to: CoralReefPlayerIOS.Frame.self, capacity: 1).pointee
+        guard let data = data else { return }
+        let cframe = data.bindMemory(to: CoralReefPlayerIOS.Frame.self, capacity: 1).pointee
+        let h = Int(cframe.height)
+        let halfH = h / 2
         let frame = Frame(
             width: Int(cframe.width),
-            height: Int(cframe.height),
+            height: h,
             format: cframe.format,
             data: [
-                UnsafeBufferPointer(start: cframe.data.0, count: Int(cframe.stride.0 * cframe.height)),
-                UnsafeBufferPointer(start: cframe.data.1, count: Int(cframe.stride.1 * cframe.height / 2)),
-                UnsafeBufferPointer(start: cframe.data.2, count: Int(cframe.stride.2 * cframe.height / 2)),
-                UnsafeBufferPointer(start: cframe.data.3, count: Int(cframe.stride.3 * cframe.height / 2))
+                makeBufferPointer(cframe.data.0, count: h > 0 && cframe.stride.0 > 0 ? Int(cframe.stride.0) * h : 0),
+                makeBufferPointer(cframe.data.1, count: halfH > 0 && cframe.stride.1 > 0 ? Int(cframe.stride.1) * halfH : 0),
+                makeBufferPointer(cframe.data.2, count: halfH > 0 && cframe.stride.2 > 0 ? Int(cframe.stride.2) * halfH : 0),
+                makeBufferPointer(cframe.data.3, count: halfH > 0 && cframe.stride.3 > 0 ? Int(cframe.stride.3) * halfH : 0)
             ],
             stride: [Int(cframe.stride.0), Int(cframe.stride.1), Int(cframe.stride.2), Int(cframe.stride.3)],
             pts: cframe.pts
         )
-        player.callback(ee, frame)
+        box.invoke(ee, frame)
     } else if ee == Event.NEW_AUDIO {
-        let cframe = data!.bindMemory(to: CoralReefPlayerIOS.Frame.self, capacity: 1).pointee
+        guard let data = data else { return }
+        let cframe = data.bindMemory(to: CoralReefPlayerIOS.Frame.self, capacity: 1).pointee
         let frame = Frame(
-            width: Int(cframe.width),
-            height: Int(cframe.height),
+            sampleRate: Int(cframe.sample_rate),
+            channels: Int(cframe.channels),
             format: cframe.format,
             data: [
-                UnsafeBufferPointer(start: cframe.data.0, count: Int(cframe.stride.0)),
+                makeBufferPointer(cframe.data.0, count: cframe.stride.0 > 0 ? Int(cframe.stride.0) : 0),
             ],
             stride: [Int(cframe.stride.0)],
             pts: cframe.pts
         )
-        player.callback(ee, frame)
+        box.invoke(ee, frame)
     } else if ee == Event.VIDEO_EXTRADATA || ee == Event.AUDIO_EXTRADATA {
-        let ced = data!.bindMemory(to: CoralReefPlayerIOS.ExtraData.self, capacity: 1).pointee
-        let ed = ced.data == nil || ced.size == 0 ? [] : Array(UnsafeBufferPointer(start: ced.data, count: Int(ced.size)))
-        player.callback(ee, ed)
+        guard let data = data else { return }
+        let ced = data.bindMemory(to: CoralReefPlayerIOS.ExtraData.self, capacity: 1).pointee
+        let ed: [UInt8] = (ced.data == nil || ced.size <= 0) ? [] : Array(UnsafeBufferPointer(start: ced.data, count: Int(ced.size)))
+        box.invoke(ee, ed)
     } else {
-        player.callback(ee, data == nil ? 0 : Int(bitPattern: data!))
+        box.invoke(ee, data == nil ? 0 : Int(bitPattern: data!))
     }
 }
 
 public class Player {
 
     var handle: crp_handle?
-    var callback: (Event, Any) -> Void = { _, _ in }
-
+    private let callbackBox = CallbackBox()
+    private var userDataPtr: UnsafeMutableRawPointer?
 
     public init() {
         handle = crp_create()
     }
 
     deinit {
+        callbackBox.deactivate()
         if let handle = handle {
             crp_destroy(handle)
+            self.handle = nil
+        }
+        if let ptr = userDataPtr {
+            Unmanaged<CallbackBox>.fromOpaque(ptr).release()
+            userDataPtr = nil
         }
     }
 
     public func auth(username: String, password: String, isMd5: Bool) {
+        guard let handle = handle else { return }
         crp_auth(handle, username, password, isMd5)
     }
 
     public func play(url: String, option: Option, callback: @escaping (Event, Any) -> Void) {
+        guard let handle = handle else { return }
+        crp_stop(handle)
+        if let ptr = userDataPtr {
+            Unmanaged<CallbackBox>.fromOpaque(ptr).release()
+            userDataPtr = nil
+        }
         var opt = CoralReefPlayerIOS.Option(
             transport: option.transport.rawValue,
             video: CoralReefPlayerIOS.Option.__Unnamed_struct_video(
@@ -155,20 +212,27 @@ public class Player {
         )
         option.hwDevice.withCString { hw_device in
             withUnsafeMutablePointer(to: &opt.video.hw_device) { ptr in
-                strncpy(ptr, hw_device, 32)
+                ptr.withMemoryRebound(to: CChar.self, capacity: 32) { charPtr in
+                    _ = strncpy(charPtr, hw_device, 31)
+                    charPtr[31] = 0
+                }
             }
         }
-        self.callback = callback
+        callbackBox.setCallback(callback)
+        let retainedPtr = Unmanaged.passRetained(callbackBox).toOpaque()
+        userDataPtr = retainedPtr
         withUnsafeMutablePointer(to: &opt) { ptr in
-            crp_play(handle, url, ptr, swift_callback, Unmanaged.passUnretained(self).toOpaque())
+            crp_play(handle, url, ptr, swift_callback, retainedPtr)
         }
     }
 
     public func replay() {
+        guard let handle = handle else { return }
         crp_replay(handle)
     }
 
     public func stop() {
+        guard let handle = handle else { return }
         crp_stop(handle)
     }
 }

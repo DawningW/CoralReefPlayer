@@ -21,7 +21,7 @@ class ViewController: UIViewController {
             transport: Transport.UDP,
             videoFormat: VideoFormat.RGBA32
         )
-        player.play(url: url, option: option, callback: { (event, data) in
+        player.play(url: url, option: option, callback: { [weak self] (event, data) in
             NSLog("event: \(event)")
             if event == Event.NEW_FRAME {
                 let frame = data as! Frame
@@ -32,7 +32,7 @@ class ViewController: UIViewController {
                 let cgImage = CGImage(width: frame.width, height: frame.height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: frame.stride[0], space: colorSpace, bitmapInfo: bitmapInfo, provider: providerRef, decode: nil, shouldInterpolate: true, intent: .defaultIntent)!
 
                 DispatchQueue.main.async {
-                    self.imagePlayer.image = UIImage(cgImage: cgImage)
+                    self?.imagePlayer.image = UIImage(cgImage: cgImage)
                 }
             }
         })

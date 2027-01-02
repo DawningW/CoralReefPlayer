@@ -17,46 +17,40 @@ namespace CoralReefPlayer.Test {
         [Fact]
         public void Test()
         {
-            Player player = new Player();
-            bool hasFrame = false;
-            Option option = new Option
+            using (ManualResetEvent frameReceived = new ManualResetEvent(false))
+            using (Player player = new Player())
             {
-                Transport = Transport.UDP,
-                VideoFormat = Format.YUV420P,
-            };
-            player.Play(URL, option, new ActionCallback(
-                (ev, data) =>
+                Option option = new Option
                 {
-                    if (ev == Event.VIDEO_EXTRADATA || ev == Event.AUDIO_EXTRADATA)
+                    Transport = Transport.UDP,
+                    VideoFormat = Format.YUV420P,
+                };
+                player.Play(URL, option, new ActionCallback(
+                    (ev, data) =>
                     {
-                        byte[] extraData = (byte[])data;
-                        output.WriteLine("received {0} extra data, size: {1}", ev == Event.VIDEO_EXTRADATA ? "video" : "audio", extraData.Length);
-                    }
-                    else
+                        if (ev == Event.VIDEO_EXTRADATA || ev == Event.AUDIO_EXTRADATA)
+                        {
+                            byte[] extraData = (byte[])data;
+                            output.WriteLine("received {0} extra data, size: {1}", ev == Event.VIDEO_EXTRADATA ? "video" : "audio", extraData.Length);
+                        }
+                        else
+                        {
+                            output.WriteLine("event: {0}, data: {1}", ev, data);
+                        }
+                    },
+                    (isAudio, frame) =>
                     {
-                        output.WriteLine("event: {0}, data: {1}", ev, data);
+                        if (!isAudio)
+                            output.WriteLine("frame: {0}x{1}, format: {2}, pts: {3}", frame.Width, frame.Height, frame.Format, frame.PTS);
+                        else
+                            output.WriteLine("audio: {0}x{1}, format: {2}, pts: {3}", frame.SampleRate, frame.Channels, frame.Format, frame.PTS);
+                        frameReceived.Set();
                     }
-                },
-                (isAudio, frame) =>
-                {
-                    if (!isAudio)
-                        output.WriteLine("frame: {0}x{1}, format: {2}, pts: {3}", frame.Width, frame.Height, frame.Format, frame.PTS);
-                    else
-                        output.WriteLine("audio: {0}x{1}, format: {2}, pts: {3}", frame.SampleRate, frame.Channels, frame.Format, frame.PTS);
-                    hasFrame = true;
-                }
-            ));
-            long start = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            while (!hasFrame)
-            {
-                Thread.Sleep(1000);
-                if (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - start > 10000)
-                {
-                    break;
-                }
+                ));
+                bool hasFrame = frameReceived.WaitOne(TimeSpan.FromSeconds(10));
+                player.Release();
+                Assert.True(hasFrame);
             }
-            player.Release();
-            Assert.True(hasFrame);
         }
     }
 }

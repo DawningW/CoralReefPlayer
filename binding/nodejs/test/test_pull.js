@@ -12,7 +12,7 @@ async function testPull() {
     let player = new crp.Player();
     let option = {
         transport: crp.Transport.UDP,
-        format: crp.Format.YUV420P,
+        video_format: crp.Format.YUV420P,
     };
     player.play(url, option, (event, data) => {
         if (event == crp.Event.NEW_FRAME || event == crp.Event.NEW_AUDIO) {

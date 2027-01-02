@@ -1,10 +1,17 @@
-#include <string>
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
 #include <unordered_map>
-#define protected public
+#include <vector>
 #include <napi.h>
-#undef protected
 #ifdef __OHOS__
+#include <unistd.h>
 #include <sys/mman.h>
 #include <sys/poll.h>
 #include <native_window/external_window.h>
@@ -14,90 +21,244 @@
 
 using namespace Napi;
 
-// The Buffer in HarmonyOS has a limit of 2MB, so we use ArrayBuffer instead.
-#ifdef __OHOS__
-// HarmonyOS need FinalizeCallback, or throw napi_invalid_arg exception
-static void FinalizeCallback(napi_env env, void *finalize_data) {}
-#define NAPI_NEW_BUFFER(env, data, length) Napi::ArrayBuffer::New(env, data, length, FinalizeCallback)
-#else
-#define NAPI_NEW_BUFFER(env, data, length) Napi::Buffer<uint8_t>::NewOrCopy(env, data, length)
-#endif
+namespace {
 
-std::unordered_map<crp_handle, Napi::ThreadSafeFunction> g_callbacks;
+struct CallbackPayload {
+    int event = 0;
+    int width = 0;
+    int height = 0;
+    int sample_rate = 0;
+    int channels = 0;
+    int format = 0;
+    uint64_t pts = 0;
+    int plane_count = 0;
+    std::vector<uint8_t> planes[4];
+    int stride[4] = {0, 0, 0, 0};
+    std::vector<uint8_t> extra_data;
+    uintptr_t event_code = 0;
+};
+
+// The Buffer in HarmonyOS has a limit of 2MB, so we use ArrayBuffer instead.
+static Napi::Value NewOwnedBuffer(Napi::Env env, const std::vector<uint8_t>& bytes) {
+#ifdef __OHOS__
+    Napi::ArrayBuffer ab = Napi::ArrayBuffer::New(env, bytes.size());
+    if (!bytes.empty()) {
+        std::memcpy(ab.Data(), bytes.data(), bytes.size());
+    }
+    return ab;
+#else
+    if (bytes.empty()) {
+        return Napi::Buffer<uint8_t>::New(env, 0);
+    }
+    return Napi::Buffer<uint8_t>::Copy(env, bytes.data(), bytes.size());
+#endif
+}
+
+static crp_handle GetHandle(const Napi::CallbackInfo& info) {
+    if (info.Length() < 1 || !info[0].IsExternal()) {
+        return nullptr;
+    }
+    return (crp_handle) info[0].As<Napi::External<void>>().Data();
+}
+
+} // namespace
+
+struct VideoFrameState {
+    std::mutex mtx;
+    std::shared_ptr<CallbackPayload> latest;
+    bool scheduled = false;
+};
+
+struct CallbackEntry {
+    Napi::ThreadSafeFunction tsfn;
+    std::shared_ptr<std::atomic<bool>> alive;
+    std::shared_ptr<VideoFrameState> video_state;
+    bool reffed = true;
+};
+
+std::mutex g_callbacks_mutex;
+std::unordered_map<crp_handle, CallbackEntry> g_callbacks;
 
 void js_callback(int event, void* data, void* user_data) {
-    Napi::ThreadSafeFunction& tsfn = g_callbacks[(crp_handle) user_data];
-    if (event == CRP_EV_VIDEO_EXTRADATA || event == CRP_EV_AUDIO_EXTRADATA) {
-        EventData::ExtraData ed = ((EventData*) data)->extra_data;
-        tsfn.BlockingCall([event, ed](Napi::Env env, Napi::Function callback) {
-            auto buffer = NAPI_NEW_BUFFER(env, (uint8_t*) ed.data, ed.size);
-            callback.Call({
-                Napi::Number::New(env, event),
-                buffer
-            });
-        });
-        return;
+    Napi::ThreadSafeFunction tsfn;
+    std::shared_ptr<std::atomic<bool>> alive;
+    std::shared_ptr<VideoFrameState> video_state;
+    {
+        std::lock_guard<std::mutex> lock(g_callbacks_mutex);
+        auto it = g_callbacks.find((crp_handle) user_data);
+        if (it == g_callbacks.end() || !it->second.alive ||
+            !it->second.alive->load(std::memory_order_acquire)) {
+            return;
+        }
+        tsfn = it->second.tsfn;
+        alive = it->second.alive;
+        video_state = it->second.video_state;
+        if (tsfn.Acquire() != napi_ok) {
+            return;
+        }
     }
-    tsfn.BlockingCall([&, event, data](Napi::Env env, Napi::Function callback) {
-        if (event == CRP_EV_NEW_FRAME) {
-            Frame* frame = (Frame*) data;
+
+    auto payload = std::make_shared<CallbackPayload>();
+    payload->event = event;
+
+    if (event == CRP_EV_NEW_FRAME) {
+        if (data == nullptr || !video_state) {
+            tsfn.Release();
+            return;
+        }
+        Frame* frame = (Frame*) data;
+        payload->width = frame->width;
+        payload->height = frame->height;
+        payload->format = frame->format;
+        payload->pts = frame->pts;
+        if (frame->format == CRP_YUV420P || frame->format == CRP_NV12 || frame->format == CRP_NV21) {
+            for (int i = 0; i < 4; i++) {
+                if (frame->data[i] == nullptr) {
+                    break;
+                }
+                int plane_h = (frame->height > 0)
+                    ? ((i == 0) ? frame->height : ((frame->height - 1) / 2 + 1))
+                    : 0;
+                if (frame->stride[i] > 0 && plane_h > 0) {
+                    size_t len = static_cast<size_t>(frame->stride[i]) * static_cast<size_t>(plane_h);
+                    payload->planes[i].assign(frame->data[i], frame->data[i] + len);
+                }
+                payload->stride[i] = frame->stride[i];
+                payload->plane_count = i + 1;
+            }
+        } else {
+            if (frame->data[0] != nullptr && frame->stride[0] > 0 && frame->height > 0) {
+                size_t len = static_cast<size_t>(frame->stride[0]) * static_cast<size_t>(frame->height);
+                payload->planes[0].assign(frame->data[0], frame->data[0] + len);
+            }
+            payload->stride[0] = frame->stride[0];
+            payload->plane_count = 1;
+        }
+
+        bool need_schedule = false;
+        {
+            std::lock_guard<std::mutex> vlock(video_state->mtx);
+            video_state->latest = std::move(payload);
+            if (!video_state->scheduled) {
+                video_state->scheduled = true;
+                need_schedule = true;
+            }
+        }
+        if (!need_schedule) {
+            tsfn.Release();
+            return;
+        }
+
+        napi_status status = tsfn.BlockingCall([video_state, alive](Napi::Env env, Napi::Function callback) {
+            std::shared_ptr<CallbackPayload> frame_payload;
+            {
+                std::lock_guard<std::mutex> vlock(video_state->mtx);
+                frame_payload = std::move(video_state->latest);
+                video_state->scheduled = false;
+            }
+            if (!alive->load(std::memory_order_acquire) || !frame_payload) {
+                return;
+            }
             Napi::Object obj = Napi::Object::New(env);
             obj.DefineProperties({
-                PropertyDescriptor::Value("width", Napi::Number::New(env, frame->width), napi_enumerable),
-                PropertyDescriptor::Value("height", Napi::Number::New(env, frame->height), napi_enumerable),
-                PropertyDescriptor::Value("format", Napi::Number::New(env, frame->format), napi_enumerable),
-                PropertyDescriptor::Value("pts", Napi::Number::New(env, frame->pts), napi_enumerable)
+                PropertyDescriptor::Value("width", Napi::Number::New(env, frame_payload->width), napi_enumerable),
+                PropertyDescriptor::Value("height", Napi::Number::New(env, frame_payload->height), napi_enumerable),
+                PropertyDescriptor::Value("format", Napi::Number::New(env, frame_payload->format), napi_enumerable),
+                PropertyDescriptor::Value("pts", Napi::Number::New(env, frame_payload->pts), napi_enumerable)
             });
-            if (frame->format == CRP_YUV420P || frame->format == CRP_NV12 || frame->format == CRP_NV21) {
-                Napi::Array data = Napi::Array::New(env);
-                Napi::Array stride = Napi::Array::New(env);
-                for (int i = 0; i < 4; i++) {
-                    if (frame->data[i] == nullptr) {
-                        break;
-                    }
-                    data.Set(i, NAPI_NEW_BUFFER(env, frame->data[i], frame->stride[i] * (frame->height >> !!i)));
-                    stride.Set(i, Napi::Number::New(env, frame->stride[i]));
+            if (frame_payload->format == CRP_YUV420P || frame_payload->format == CRP_NV12 || frame_payload->format == CRP_NV21) {
+                Napi::Array data_arr = Napi::Array::New(env, frame_payload->plane_count);
+                Napi::Array stride_arr = Napi::Array::New(env, frame_payload->plane_count);
+                for (int i = 0; i < frame_payload->plane_count; i++) {
+                    data_arr.Set(i, NewOwnedBuffer(env, frame_payload->planes[i]));
+                    stride_arr.Set(i, Napi::Number::New(env, frame_payload->stride[i]));
                 }
                 obj.DefineProperties({
-                    PropertyDescriptor::Value("data", data, napi_enumerable),
-                    PropertyDescriptor::Value("stride", stride, napi_enumerable)
+                    PropertyDescriptor::Value("data", data_arr, napi_enumerable),
+                    PropertyDescriptor::Value("stride", stride_arr, napi_enumerable)
                 });
             } else {
                 obj.DefineProperties({
-                    // Electron 21+ not allow to use external buffer, must copy.
-                    // See https://github.com/nodejs/node-addon-api/blob/main/doc/external_buffer.md
-                    PropertyDescriptor::Value("data", NAPI_NEW_BUFFER(
-                        env, frame->data[0], frame->stride[0] * frame->height), napi_enumerable),
-                    PropertyDescriptor::Value("stride", Napi::Number::New(env, frame->stride[0]), napi_enumerable),
+                    PropertyDescriptor::Value("data", NewOwnedBuffer(env, frame_payload->planes[0]), napi_enumerable),
+                    PropertyDescriptor::Value("stride", Napi::Number::New(env, frame_payload->stride[0]), napi_enumerable)
                 });
             }
             callback.Call({
-                Napi::Number::New(env, event),
+                Napi::Number::New(env, frame_payload->event),
                 obj
             });
-        } else if (event == CRP_EV_NEW_AUDIO) {
-            Frame* frame = (Frame*) data;
+        });
+        if (status != napi_ok) {
+            std::lock_guard<std::mutex> vlock(video_state->mtx);
+            video_state->scheduled = false;
+            if (!alive->load(std::memory_order_acquire)) {
+                video_state->latest.reset();
+            }
+        }
+        tsfn.Release();
+        return;
+    } else if (event == CRP_EV_NEW_AUDIO) {
+        if (data == nullptr) {
+            tsfn.Release();
+            return;
+        }
+        Frame* frame = (Frame*) data;
+        payload->sample_rate = frame->sample_rate;
+        payload->channels = frame->channels;
+        payload->format = frame->format;
+        payload->pts = frame->pts;
+        if (frame->data[0] != nullptr && frame->stride[0] > 0) {
+            size_t len = static_cast<size_t>(frame->stride[0]);
+            payload->planes[0].assign(frame->data[0], frame->data[0] + len);
+        }
+        payload->stride[0] = frame->stride[0];
+        payload->plane_count = 1;
+    } else if (event == CRP_EV_VIDEO_EXTRADATA || event == CRP_EV_AUDIO_EXTRADATA) {
+        if (data != nullptr) {
+            EventData* ed = (EventData*) data;
+            if (ed->extra_data.data != nullptr && ed->extra_data.size > 0) {
+                payload->extra_data.assign(
+                    ed->extra_data.data,
+                    ed->extra_data.data + static_cast<size_t>(ed->extra_data.size));
+            }
+        }
+    } else {
+        payload->event_code = reinterpret_cast<uintptr_t>(data);
+    }
+
+    napi_status status = tsfn.BlockingCall([payload, alive](Napi::Env env, Napi::Function callback) {
+        if (!alive->load(std::memory_order_acquire)) {
+            return;
+        }
+        if (payload->event == CRP_EV_NEW_AUDIO) {
             Napi::Object obj = Napi::Object::New(env);
             obj.DefineProperties({
-                PropertyDescriptor::Value("sample_rate", Napi::Number::New(env, frame->sample_rate), napi_enumerable),
-                PropertyDescriptor::Value("channels", Napi::Number::New(env, frame->channels), napi_enumerable),
-                PropertyDescriptor::Value("format", Napi::Number::New(env, frame->format), napi_enumerable),
-                PropertyDescriptor::Value("data", NAPI_NEW_BUFFER(
-                    env, frame->data[0], frame->stride[0]), napi_enumerable),
-                PropertyDescriptor::Value("stride", Napi::Number::New(env, frame->stride[0]), napi_enumerable),
-                PropertyDescriptor::Value("pts", Napi::Number::New(env, frame->pts), napi_enumerable)
+                PropertyDescriptor::Value("sample_rate", Napi::Number::New(env, payload->sample_rate), napi_enumerable),
+                PropertyDescriptor::Value("channels", Napi::Number::New(env, payload->channels), napi_enumerable),
+                PropertyDescriptor::Value("format", Napi::Number::New(env, payload->format), napi_enumerable),
+                PropertyDescriptor::Value("data", NewOwnedBuffer(env, payload->planes[0]), napi_enumerable),
+                PropertyDescriptor::Value("stride", Napi::Number::New(env, payload->stride[0]), napi_enumerable),
+                PropertyDescriptor::Value("pts", Napi::Number::New(env, payload->pts), napi_enumerable)
             });
             callback.Call({
-                Napi::Number::New(env, event),
+                Napi::Number::New(env, payload->event),
                 obj
+            });
+        } else if (payload->event == CRP_EV_VIDEO_EXTRADATA || payload->event == CRP_EV_AUDIO_EXTRADATA) {
+            auto buffer = NewOwnedBuffer(env, payload->extra_data);
+            callback.Call({
+                Napi::Number::New(env, payload->event),
+                buffer
             });
         } else {
             callback.Call({
-                Napi::Number::New(env, event),
-                Napi::Number::New(env, (uintptr_t) data)
+                Napi::Number::New(env, payload->event),
+                Napi::Number::New(env, payload->event_code)
             });
         }
     });
+    (void) status;
+    tsfn.Release();
 }
 
 Napi::Value Create(const Napi::CallbackInfo& info) {
@@ -107,108 +268,224 @@ Napi::Value Create(const Napi::CallbackInfo& info) {
 }
 
 void Destroy(const Napi::CallbackInfo& info) {
-    Napi::Env env = info.Env();
-    crp_handle handle = (crp_handle) info[0].As<Napi::External<void>>().Data();
+    crp_handle handle = GetHandle(info);
+    if (handle == nullptr) {
+        return;
+    }
     crp_destroy(handle);
-    if (g_callbacks.find(handle) != g_callbacks.end()) {
-        Napi::ThreadSafeFunction& tsfn = g_callbacks[handle];
+    Napi::ThreadSafeFunction tsfn;
+    std::shared_ptr<std::atomic<bool>> alive;
+    std::shared_ptr<VideoFrameState> video_state;
+    bool has_tsfn = false;
+    {
+        std::lock_guard<std::mutex> lock(g_callbacks_mutex);
+        auto it = g_callbacks.find(handle);
+        if (it != g_callbacks.end()) {
+            tsfn = it->second.tsfn;
+            alive = it->second.alive;
+            video_state = it->second.video_state;
+            has_tsfn = true;
+            g_callbacks.erase(it);
+        }
+    }
+    if (alive) {
+        alive->store(false, std::memory_order_release);
+    }
+    if (video_state) {
+        std::lock_guard<std::mutex> vlock(video_state->mtx);
+        video_state->latest.reset();
+        video_state->scheduled = false;
+    }
+    if (has_tsfn) {
         tsfn.Abort();
-        FunctionReference* callbackRef = static_cast<FunctionReference*>(tsfn.GetContext());
-        delete callbackRef;
-        g_callbacks.erase(handle);
     }
 }
 
 void Auth(const Napi::CallbackInfo& info) {
-    Napi::Env env = info.Env();
-    crp_handle handle = (crp_handle) info[0].As<Napi::External<void>>().Data();
+    crp_handle handle = GetHandle(info);
+    if (handle == nullptr || info.Length() < 3 || !info[1].IsString() || !info[2].IsString()) {
+        return;
+    }
     std::string username = info[1].As<Napi::String>().Utf8Value();
     std::string password = info[2].As<Napi::String>().Utf8Value();
-    bool is_md5 = info[3].As<Napi::Boolean>().Value();
+    bool is_md5 = (info.Length() >= 4 && info[3].IsBoolean())
+        ? info[3].As<Napi::Boolean>().Value()
+        : false;
     crp_auth(handle, username.c_str(), password.c_str(), is_md5);
 }
 
 void Play(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
-    crp_handle handle = (crp_handle) info[0].As<Napi::External<void>>().Data();
-    std::string url = info[1].As<Napi::String>().Utf8Value();
-    Napi::Object obj = info[2].As<Napi::Object>();
-    Option option{};
-    if (obj.Has("transport")) {
-        option.transport = obj.Get("transport").As<Napi::Number>().Int32Value();
-    }
-    if (obj.Has("width")) {
-        option.video.width = obj.Get("width").As<Napi::Number>().Int32Value();
-    }
-    if (obj.Has("height")) {
-        option.video.height = obj.Get("height").As<Napi::Number>().Int32Value();
-    }
-    if (obj.Has("video_format")) {
-        option.video.format = obj.Get("video_format").As<Napi::Number>().Int32Value();
-    }
-    if (obj.Has("hw_device")) {
-        std::string hw_device = obj.Get("hw_device").As<Napi::String>().Utf8Value();
-        strncpy(option.video.hw_device, hw_device.c_str(), sizeof(option.video.hw_device));
-        option.video.hw_device[sizeof(option.video.hw_device) - 1] = '\0';
-    }
-    if (obj.Has("enable_audio")) {
-        option.enable_audio = obj.Get("enable_audio").As<Napi::Boolean>().Value();
-    }
-    if (obj.Has("sample_rate")) {
-        option.audio.sample_rate = obj.Get("sample_rate").As<Napi::Number>().Int32Value();
-    }
-    if (obj.Has("channels")) {
-        option.audio.channels = obj.Get("channels").As<Napi::Number>().Int32Value();
-    }
-    if (obj.Has("audio_format")) {
-        option.audio.format = obj.Get("audio_format").As<Napi::Number>().Int32Value();
-    }
-    if (obj.Has("timeout")) {
-        option.timeout = obj.Get("timeout").As<Napi::Number>().Int64Value();
-    }
-    if (g_callbacks.find(handle) != g_callbacks.end()) {
+    crp_handle handle = GetHandle(info);
+    if (handle == nullptr || info.Length() < 2 || !info[1].IsString()) {
         return;
     }
-    Napi::Function callback = info[3].As<Napi::Function>();
-    FunctionReference* callbackRef = new FunctionReference();
-    *callbackRef = Napi::Persistent(callback);
-    g_callbacks[handle] = Napi::ThreadSafeFunction::New(
-        env, callback, "AsyncCallback", 0, 1, callbackRef, [](Napi::Env, FunctionReference*) {});
-    crp_play(handle, url.c_str(), &option, js_callback, handle);
+    std::string url = info[1].As<Napi::String>().Utf8Value();
+    Option option{};
+    if (info.Length() >= 3 && !info[2].IsUndefined() && !info[2].IsNull()) {
+        if (!info[2].IsObject()) {
+            Napi::TypeError::New(env, "option must be an object").ThrowAsJavaScriptException();
+            return;
+        }
+        Napi::Object obj = info[2].As<Napi::Object>();
+        Napi::Value v = obj.Get("transport");
+        if (v.IsNumber()) {
+            option.transport = v.As<Napi::Number>().Int32Value();
+        }
+        v = obj.Get("width");
+        if (v.IsNumber()) {
+            option.video.width = v.As<Napi::Number>().Int32Value();
+        }
+        v = obj.Get("height");
+        if (v.IsNumber()) {
+            option.video.height = v.As<Napi::Number>().Int32Value();
+        }
+        v = obj.Get("video_format");
+        if (v.IsNumber()) {
+            option.video.format = v.As<Napi::Number>().Int32Value();
+        }
+        v = obj.Get("hw_device");
+        if (v.IsString()) {
+            std::string hw_device = v.As<Napi::String>().Utf8Value();
+            strncpy(option.video.hw_device, hw_device.c_str(), sizeof(option.video.hw_device) - 1);
+            option.video.hw_device[sizeof(option.video.hw_device) - 1] = '\0';
+        }
+        v = obj.Get("enable_audio");
+        if (v.IsBoolean()) {
+            option.enable_audio = v.As<Napi::Boolean>().Value();
+        }
+        v = obj.Get("sample_rate");
+        if (v.IsNumber()) {
+            option.audio.sample_rate = v.As<Napi::Number>().Int32Value();
+        }
+        v = obj.Get("channels");
+        if (v.IsNumber()) {
+            option.audio.channels = v.As<Napi::Number>().Int32Value();
+        }
+        v = obj.Get("audio_format");
+        if (v.IsNumber()) {
+            option.audio.format = v.As<Napi::Number>().Int32Value();
+        }
+        v = obj.Get("timeout");
+        if (v.IsNumber()) {
+            option.timeout = v.As<Napi::Number>().Int64Value();
+        }
+    }
+
+    bool has_callback = false;
+    Napi::Function callback;
+    if (info.Length() >= 4 && !info[3].IsUndefined() && !info[3].IsNull()) {
+        if (!info[3].IsFunction()) {
+            Napi::TypeError::New(env, "callback must be a function").ThrowAsJavaScriptException();
+            return;
+        }
+        callback = info[3].As<Napi::Function>();
+        has_callback = true;
+    }
+
+    crp_stop(handle);
+
+    Napi::ThreadSafeFunction old_tsfn;
+    std::shared_ptr<std::atomic<bool>> old_alive;
+    std::shared_ptr<VideoFrameState> old_video_state;
+    bool has_old = false;
+    if (has_callback) {
+        CallbackEntry entry;
+        entry.tsfn = Napi::ThreadSafeFunction::New(
+            env, callback, "AsyncCallback", 0, 1, [](Napi::Env) {});
+        entry.alive = std::make_shared<std::atomic<bool>>(true);
+        entry.video_state = std::make_shared<VideoFrameState>();
+        entry.reffed = true;
+        {
+            std::lock_guard<std::mutex> lock(g_callbacks_mutex);
+            auto it = g_callbacks.find(handle);
+            if (it != g_callbacks.end()) {
+                old_tsfn = it->second.tsfn;
+                old_alive = it->second.alive;
+                old_video_state = it->second.video_state;
+                has_old = true;
+                it->second = std::move(entry);
+            } else {
+                g_callbacks.emplace(handle, std::move(entry));
+            }
+        }
+    } else {
+        std::lock_guard<std::mutex> lock(g_callbacks_mutex);
+        auto it = g_callbacks.find(handle);
+        if (it != g_callbacks.end()) {
+            old_tsfn = it->second.tsfn;
+            old_alive = it->second.alive;
+            old_video_state = it->second.video_state;
+            has_old = true;
+            g_callbacks.erase(it);
+        }
+    }
+    if (old_alive) {
+        old_alive->store(false, std::memory_order_release);
+    }
+    if (old_video_state) {
+        std::lock_guard<std::mutex> vlock(old_video_state->mtx);
+        old_video_state->latest.reset();
+        old_video_state->scheduled = false;
+    }
+    if (has_old) {
+        old_tsfn.Abort();
+    }
+
+    crp_play(handle, url.c_str(), &option, has_callback ? js_callback : nullptr, has_callback ? handle : nullptr);
 }
 
 void Replay(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
-    crp_handle handle = (crp_handle) info[0].As<Napi::External<void>>().Data();
-    if (g_callbacks.find(handle) != g_callbacks.end()) {
-        Napi::ThreadSafeFunction& tsfn = g_callbacks[handle];
-        FunctionReference* callbackRef = static_cast<FunctionReference*>(tsfn.GetContext());
-        crp_stop(handle);
-        tsfn.Abort();
-        callbackRef->Call({
-            Napi::Number::New(env, CRP_EV_STOP),
-            Napi::Number::New(env, 0)
-        });
-        g_callbacks[handle] = Napi::ThreadSafeFunction::New(
-            env, callbackRef->Value(), "AsyncCallback", 0, 1, callbackRef, [](Napi::Env, FunctionReference*) {});
-        crp_replay(handle);
+    crp_handle handle = GetHandle(info);
+    if (handle == nullptr) {
+        return;
     }
+    Napi::ThreadSafeFunction tsfn;
+    bool should_ref = false;
+    {
+        std::lock_guard<std::mutex> lock(g_callbacks_mutex);
+        auto it = g_callbacks.find(handle);
+        if (it != g_callbacks.end() && !it->second.reffed) {
+            tsfn = it->second.tsfn;
+            it->second.reffed = true;
+            should_ref = true;
+        }
+    }
+    if (should_ref) {
+        tsfn.Ref(env);
+    }
+    crp_replay(handle);
 }
 
 void Stop(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
-    crp_handle handle = (crp_handle) info[0].As<Napi::External<void>>().Data();
+    crp_handle handle = GetHandle(info);
+    if (handle == nullptr) {
+        return;
+    }
     crp_stop(handle);
-    if (g_callbacks.find(handle) != g_callbacks.end()) {
-        Napi::ThreadSafeFunction& tsfn = g_callbacks[handle];
-        tsfn.Abort();
-        FunctionReference* callbackRef = static_cast<FunctionReference*>(tsfn.GetContext());
-        callbackRef->Call({
-            Napi::Number::New(env, CRP_EV_STOP),
-            Napi::Number::New(env, 0)
-        });
-        delete callbackRef;
-        g_callbacks.erase(handle);
+    Napi::ThreadSafeFunction tsfn;
+    std::shared_ptr<VideoFrameState> video_state;
+    bool should_unref = false;
+    {
+        std::lock_guard<std::mutex> lock(g_callbacks_mutex);
+        auto it = g_callbacks.find(handle);
+        if (it != g_callbacks.end()) {
+            video_state = it->second.video_state;
+            if (it->second.reffed) {
+                tsfn = it->second.tsfn;
+                it->second.reffed = false;
+                should_unref = true;
+            }
+        }
+    }
+    if (video_state) {
+        std::lock_guard<std::mutex> vlock(video_state->mtx);
+        video_state->latest.reset();
+    }
+    if (should_unref) {
+        tsfn.Unref(env);
     }
 }
 
@@ -226,17 +503,46 @@ Napi::Value VersionCode(const Napi::CallbackInfo& info) {
 
 #ifdef __OHOS__
 void render(const Napi::CallbackInfo& info) {
-    uint64_t surfaceId = std::stoull(info[0].As<Napi::String>().Utf8Value());
+    if (info.Length() < 2 || !info[0].IsString() || !info[1].IsObject()) {
+        return;
+    }
+    std::string surfaceIdStr = info[0].As<Napi::String>().Utf8Value();
+    if (surfaceIdStr.empty() || surfaceIdStr[0] < '0' || surfaceIdStr[0] > '9') {
+        return;
+    }
+    char* endptr = nullptr;
+    errno = 0;
+    unsigned long long parsed = std::strtoull(surfaceIdStr.c_str(), &endptr, 10);
+    if (errno != 0 || endptr == surfaceIdStr.c_str() || *endptr != '\0') {
+        return;
+    }
+    uint64_t surfaceId = static_cast<uint64_t>(parsed);
     Napi::Object frame = info[1].As<Napi::Object>();
-    int width = frame.Get("width").As<Napi::Number>().Int32Value();
-    int height = frame.Get("height").As<Napi::Number>().Int32Value();
-    int format = frame.Get("format").As<Napi::Number>().Int32Value();
-    Napi::ArrayBuffer data = frame.Get("data").As<Napi::ArrayBuffer>();
+    Napi::Value widthVal = frame.Get("width");
+    Napi::Value heightVal = frame.Get("height");
+    Napi::Value dataVal = frame.Get("data");
+    Napi::Value strideVal = frame.Get("stride");
+    if (!widthVal.IsNumber() || !heightVal.IsNumber() || !dataVal.IsArrayBuffer() || !strideVal.IsNumber()) {
+        return;
+    }
+    int width = widthVal.As<Napi::Number>().Int32Value();
+    int height = heightVal.As<Napi::Number>().Int32Value();
+    int stride = strideVal.As<Napi::Number>().Int32Value();
+    if (width <= 0 || height <= 0 || stride <= 0) {
+        return;
+    }
+    Napi::ArrayBuffer data = dataVal.As<Napi::ArrayBuffer>();
     uint8_t* pData = static_cast<uint8_t*>(data.Data());
-    int stride = frame.Get("stride").As<Napi::Number>().Int32Value();
+    if (pData == nullptr ||
+        static_cast<size_t>(stride) > data.ByteLength() / static_cast<size_t>(height)) {
+        return;
+    }
 
     OHNativeWindow* nativeWindow = nullptr;
-    OH_NativeWindow_CreateNativeWindowFromSurfaceId(surfaceId, &nativeWindow);
+    if (OH_NativeWindow_CreateNativeWindowFromSurfaceId(surfaceId, &nativeWindow) != 0 ||
+        nativeWindow == nullptr) {
+        return;
+    }
 
     OH_NativeWindow_NativeWindowHandleOpt(nativeWindow, SET_BUFFER_GEOMETRY, width, height);
     OH_NativeWindow_NativeWindowHandleOpt(nativeWindow, SET_FORMAT, NATIVEBUFFER_PIXEL_FMT_RGBA_8888);
@@ -247,30 +553,59 @@ void render(const Napi::CallbackInfo& info) {
 
     OHNativeWindowBuffer* nativeWindowBuffer = nullptr;
     int32_t fenceFd = -1;
-    OH_NativeWindow_NativeWindowRequestBuffer(nativeWindow, &nativeWindowBuffer, &fenceFd);
-    BufferHandle* bufferHandle = OH_NativeWindow_GetBufferHandleFromNative(nativeWindowBuffer);
-    uint8_t* dstBuffer = static_cast<uint8_t*>(
-        mmap(bufferHandle->virAddr, bufferHandle->size, PROT_READ | PROT_WRITE, MAP_SHARED, bufferHandle->fd, 0)
-    );
+    if (OH_NativeWindow_NativeWindowRequestBuffer(nativeWindow, &nativeWindowBuffer, &fenceFd) != 0 ||
+        nativeWindowBuffer == nullptr) {
+        if (fenceFd >= 0) {
+            close(fenceFd);
+        }
+        OH_NativeWindow_DestroyNativeWindow(nativeWindow);
+        return;
+    }
 
-    if (fenceFd != -1) {
-        struct pollfd pollfds = {0};
+    BufferHandle* bufferHandle = OH_NativeWindow_GetBufferHandleFromNative(nativeWindowBuffer);
+    if (bufferHandle == nullptr || bufferHandle->size <= 0 || bufferHandle->stride <= 0) {
+        if (fenceFd >= 0) {
+            close(fenceFd);
+        }
+        OH_NativeWindow_NativeWindowAbortBuffer(nativeWindow, nativeWindowBuffer);
+        OH_NativeWindow_DestroyNativeWindow(nativeWindow);
+        return;
+    }
+
+    void* mapped = mmap(bufferHandle->virAddr, bufferHandle->size, PROT_READ | PROT_WRITE, MAP_SHARED, bufferHandle->fd, 0);
+    if (mapped == MAP_FAILED || mapped == nullptr) {
+        if (fenceFd >= 0) {
+            close(fenceFd);
+        }
+        OH_NativeWindow_NativeWindowAbortBuffer(nativeWindow, nativeWindowBuffer);
+        OH_NativeWindow_DestroyNativeWindow(nativeWindow);
+        return;
+    }
+    uint8_t* dstBuffer = static_cast<uint8_t*>(mapped);
+
+    if (fenceFd >= 0) {
+        struct pollfd pollfds{};
         pollfds.fd = fenceFd;
         pollfds.events = POLLIN;
         int ret = -1;
         do {
             ret = poll(&pollfds, 1, 3000);
         } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+        close(fenceFd);
+        fenceFd = -1;
     }
 
-    int srcLineSize = stride;
-    int dstLineSize = bufferHandle->stride;
-    for (int i = 0; i < height; ++i) {
-        memcpy(dstBuffer + i * dstLineSize, pData + i * srcLineSize, srcLineSize);
+    size_t srcLineSize = static_cast<size_t>(stride);
+    size_t dstLineSize = static_cast<size_t>(bufferHandle->stride);
+    size_t maxRows = static_cast<size_t>(bufferHandle->size) / dstLineSize;
+    size_t rows = std::min(static_cast<size_t>(height), maxRows);
+    size_t copyBytes = std::min(srcLineSize, dstLineSize);
+    for (size_t i = 0; i < rows; ++i) {
+        memcpy(dstBuffer + i * dstLineSize, pData + i * srcLineSize, copyBytes);
     }
 
     Region region{};
-    OH_NativeWindow_NativeWindowFlushBuffer(nativeWindow, nativeWindowBuffer, fenceFd, region);
+    OH_NativeWindow_NativeWindowFlushBuffer(nativeWindow, nativeWindowBuffer, -1, region);
 
     munmap(dstBuffer, bufferHandle->size);
     OH_NativeWindow_DestroyNativeWindow(nativeWindow);

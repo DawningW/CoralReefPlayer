@@ -14,6 +14,13 @@ if(NOT ANDROID)
         COPY ${CMAKE_CURRENT_SOURCE_DIR}/
         DESTINATION ${CMAKE_CURRENT_BINARY_DIR}
     )
+    if(NOT CMAKE_HOST_WIN32)
+        file(CHMOD ${CMAKE_CURRENT_BINARY_DIR}/gradlew
+            PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE
+                        GROUP_READ GROUP_EXECUTE
+                        WORLD_READ WORLD_EXECUTE
+        )
+    endif()
 
     configure_file(
         ${CMAKE_CURRENT_BINARY_DIR}/gradle.properties.in
@@ -45,11 +52,21 @@ if(ANDROID)
         PRIVATE
             "-Wl,-z,max-page-size=16384"
     )
+elseif(APPLE)
+    set_target_properties(crp_native PROPERTIES
+        BUILD_WITH_INSTALL_RPATH TRUE
+        INSTALL_RPATH "@loader_path"
+    )
+elseif(UNIX)
+    set_target_properties(crp_native PROPERTIES
+        BUILD_WITH_INSTALL_RPATH TRUE
+        INSTALL_RPATH "$ORIGIN"
+    )
 endif()
 
 target_link_libraries(crp_native
     PRIVATE
-        ${JNI_LIBRARIES}
+        $<$<BOOL:${ANDROID}>:${JNI_LIBRARIES}>
         CoralReefPlayer
 )
 

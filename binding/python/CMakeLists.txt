@@ -25,22 +25,15 @@ file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/generate.cmake "
     )
 ")
 
-add_custom_command(
-    OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/setup.py
+add_custom_target(python-prepare
     COMMAND ${CMAKE_COMMAND}
             -DPROJECT_VERSION="${PROJECT_VERSION}"
             -DCRP_INCLUDE_DIR="${CRP_INCLUDE_DIR}"
             -DCRP_LIBRARY_DIR="$<TARGET_FILE_DIR:CoralReefPlayer>"
             -DCRP_LIBRARY=CoralReefPlayer
             -P ${CMAKE_CURRENT_BINARY_DIR}/generate.cmake
-    DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/setup.py.in
-)
-
-add_custom_target(python-prepare
-    COMMAND echo "Build python binding"
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
     DEPENDS CoralReefPlayer
-            ${CMAKE_CURRENT_BINARY_DIR}/setup.py
 )
 add_copy_libs_command(python-prepare coralreefplayer/)
 

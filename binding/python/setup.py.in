@@ -1,8 +1,15 @@
 #coding=utf-8
+import sys
 from setuptools import setup
 from pybind11.setup_helpers import Pybind11Extension, build_ext
 
 __version__ = "@PROJECT_VERSION@"
+
+extra_link_args = []
+if sys.platform.startswith("linux"):
+    extra_link_args.append("-Wl,-rpath,$ORIGIN")
+elif sys.platform == "darwin":
+    extra_link_args.append("-Wl,-rpath,@loader_path")
 
 ext_modules = [
     Pybind11Extension(
@@ -10,7 +17,8 @@ ext_modules = [
         ["src/main.cpp"],
         include_dirs=["@CRP_INCLUDE_DIR@"],
         library_dirs=["@CRP_LIBRARY_DIR@"],
-        libraries=["@CRP_LIBRARY@"]
+        libraries=["@CRP_LIBRARY@"],
+        extra_link_args=extra_link_args
     )
 ]
 
@@ -23,7 +31,7 @@ setup(
     url="http://nas.oureda.cn:8418/ROV/CoralReefPlayer",
     packages=["coralreefplayer"],
     package_dir={"coralreefplayer": "coralreefplayer"},
-    package_data={"coralreefplayer": ["*.dll", "*.so", "*.dylib"]},
+    package_data={"coralreefplayer": ["*.dll", "*.so", "*.dylib", "*.pyi"]},
     ext_modules=ext_modules,
     cmdclass={"build_ext": build_ext},
     python_requires=">=3.7"

@@ -12,21 +12,27 @@ class Player {
         this.callback = null
     }
     release() {
-        Module.destroy(this.handle)
+        if (!this.handle) return
+        const h = this.handle
         this.handle = null
         this.callback = null
+        Module.destroy(h)
     }
     auth(username, password, isMD5) {
+        if (!this.handle) return
         Module.auth(this.handle, username, password, isMD5)
     }
     play(url, option, callback) {
+        if (!this.handle) return
         this.callback = callback // avoid GC
         Module.play(this.handle, url, option, callback)
     }
     replay() {
+        if (!this.handle) return
         Module.replay(this.handle)
     }
     stop() {
+        if (!this.handle) return
         Module.stop(this.handle)
     }
 }
