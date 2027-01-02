@@ -2,17 +2,29 @@
 
 #if !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
 
-#include <thread>
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 
 using CRPThread = std::thread;
+using CRPThreadId = std::thread::id;
+using CRPMutex = std::mutex;
+using CRPCondVar = std::condition_variable;
 using CRPFlag = std::atomic_flag;
+
+inline CRPThreadId crp_current_thread_id() noexcept
+{
+    return std::this_thread::get_id();
+}
 
 #else
 
 #include <exception>
 #include <functional>
+#include <mutex>
 #include <stdexcept>
+#include <utility>
 #include <emscripten.h>
 extern "C"
 {
@@ -23,21 +35,26 @@ class CRPThread
 {
 public:
     typedef emfiber_pthread_t native_handle_type;
+    typedef emfiber_pthread_t id;
 
     CRPThread() noexcept : m_handle(nullptr) {}
 
-    template <class F, class ...Args> 
-    explicit CRPThread(F&& f, Args&&... args)
+    template <class F, class ...Args>
+    explicit CRPThread(F&& f, Args&&... args) : m_handle(nullptr)
     {
         auto entry = new std::function<void()>;
         *entry = std::bind(std::forward<F>(f), std::forward<Args>(args)...);
-        emfiber_pthread_create(&m_handle, nullptr, [](void* arg) -> void*
+        if (emfiber_pthread_create(&m_handle, nullptr, [](void* arg) -> void*
         {
             auto entry = static_cast<std::function<void()>*>(arg);
             (*entry)();
             delete entry;
             return nullptr;
-        }, entry);
+        }, entry) != 0)
+        {
+            delete entry;
+            m_handle = nullptr;
+        }
     }
 
     ~CRPThread()
@@ -76,6 +93,11 @@ public:
         return m_handle != nullptr;
     }
 
+    id get_id() const noexcept
+    {
+        return m_handle;
+    }
+
     void join()
     {
         if (!joinable())
@@ -104,6 +126,100 @@ private:
     native_handle_type m_handle;
 };
 
+using CRPThreadId = CRPThread::id;
+
+inline CRPThreadId crp_current_thread_id() noexcept
+{
+    return emfiber_pthread_self();
+}
+
+class CRPMutex
+{
+public:
+    CRPMutex() noexcept
+    {
+        emfiber_pthread_mutex_init(&m_mutex, nullptr);
+    }
+
+    ~CRPMutex()
+    {
+        emfiber_pthread_mutex_destroy(&m_mutex);
+    }
+
+    CRPMutex(const CRPMutex&) = delete;
+    CRPMutex& operator=(const CRPMutex&) = delete;
+
+    void lock()
+    {
+        if (emfiber_pthread_mutex_trylock(&m_mutex) != 0)
+        {
+            emfiber_pthread_mutex_lock(&m_mutex);
+        }
+    }
+
+    bool try_lock()
+    {
+        return emfiber_pthread_mutex_trylock(&m_mutex) == 0;
+    }
+
+    void unlock()
+    {
+        emfiber_pthread_mutex_unlock(&m_mutex);
+    }
+
+    emfiber_pthread_mutex_t* native_handle() noexcept
+    {
+        return &m_mutex;
+    }
+
+private:
+    emfiber_pthread_mutex_t m_mutex;
+};
+
+class CRPCondVar
+{
+public:
+    CRPCondVar() noexcept
+    {
+        emfiber_pthread_cond_init(&m_cond, nullptr);
+    }
+
+    ~CRPCondVar()
+    {
+        emfiber_pthread_cond_destroy(&m_cond);
+    }
+
+    CRPCondVar(const CRPCondVar&) = delete;
+    CRPCondVar& operator=(const CRPCondVar&) = delete;
+
+    void notify_one() noexcept
+    {
+        emfiber_pthread_cond_signal(&m_cond);
+    }
+
+    void notify_all() noexcept
+    {
+        emfiber_pthread_cond_broadcast(&m_cond);
+    }
+
+    void wait(std::unique_lock<CRPMutex>& lock)
+    {
+        emfiber_pthread_cond_wait(&m_cond, lock.mutex()->native_handle());
+    }
+
+    template <typename Pred>
+    void wait(std::unique_lock<CRPMutex>& lock, Pred pred)
+    {
+        while (!pred())
+        {
+            wait(lock);
+        }
+    }
+
+private:
+    emfiber_pthread_cond_t m_cond;
+};
+
 struct CRPFlag
 {
     CRPFlag() noexcept : m_state(false)
@@ -112,12 +228,18 @@ struct CRPFlag
         emfiber_pthread_cond_init(&m_cond, nullptr);
     }
 
+    ~CRPFlag()
+    {
+        emfiber_pthread_cond_destroy(&m_cond);
+        emfiber_pthread_mutex_destroy(&m_mutex);
+    }
+
     CRPFlag(const CRPFlag&) = delete;
     CRPFlag& operator=(const CRPFlag&) = delete;
 
     bool test() noexcept
     {
-        emfiber_pthread_mutex_lock(&m_mutex);
+        lockMutex();
         bool ret = m_state;
         emfiber_pthread_mutex_unlock(&m_mutex);
         return ret;
@@ -125,7 +247,7 @@ struct CRPFlag
 
     bool test_and_set() noexcept
     {
-        emfiber_pthread_mutex_lock(&m_mutex);
+        lockMutex();
         bool ret = m_state;
         m_state = true;
         emfiber_pthread_mutex_unlock(&m_mutex);
@@ -134,15 +256,15 @@ struct CRPFlag
 
     void clear() noexcept
     {
-        emfiber_pthread_mutex_lock(&m_mutex);
+        lockMutex();
         m_state = false;
         emfiber_pthread_mutex_unlock(&m_mutex);
-        if (!m_state) notify_all();
+        notify_all();
     }
 
     void wait(bool old) const noexcept
     {
-        emfiber_pthread_mutex_lock(&m_mutex);
+        lockMutex();
         while (m_state == old)
         {
             emfiber_pthread_cond_wait(&m_cond, &m_mutex);
@@ -161,6 +283,14 @@ struct CRPFlag
     }
 
 private:
+    void lockMutex() const noexcept
+    {
+        if (emfiber_pthread_mutex_trylock(&m_mutex) != 0)
+        {
+            emfiber_pthread_mutex_lock(&m_mutex);
+        }
+    }
+
     bool m_state;
     mutable emfiber_pthread_mutex_t m_mutex;
     mutable emfiber_pthread_cond_t m_cond;

@@ -74,6 +74,9 @@ public:
   u_int8_t stream_type;
   double lastSeenPTS;
   MPEG2TransportStreamDemuxedTrack* streamSource;
+#if CRP_MODIFY
+  FramedSource* streamFramer;
+#endif
   MediaSink* streamSink;
 };
 

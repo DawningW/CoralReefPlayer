@@ -227,7 +227,7 @@ our_srandom(unsigned int x)
 	else {
 		state[0] = x;
 		for (i = 1; i < rand_deg; i++)
-			state[i] = 1103515245 * state[i - 1] + 12345;
+			state[i] = (long)(1103515245UL * (unsigned long)state[i - 1] + 12345UL);
 		fptr = &state[rand_sep];
 		rptr = &state[0];
 		for (i = 0; i < 10 * rand_deg; i++)
@@ -379,7 +379,7 @@ long our_random() {
   long i;
 
   if (rand_type == TYPE_0) {
-    i = state[0] = (state[0] * 1103515245 + 12345) & 0x7fffffff;
+    i = state[0] = (long)(((unsigned long)state[0] * 1103515245UL + 12345UL) & 0x7fffffffUL);
   } else {
     /* Make copies of "rptr" and "fptr" before working with them, in case we're being called concurrently by multiple threads: */
     long* rp = rptr;
@@ -392,8 +392,8 @@ long our_random() {
       if (rp <= fp) rp = fp-SEP_3; else rp = fp+DEG_3-SEP_3;
     }
 
-    *fp += *rp;
-    i = (*fp >> 1) & 0x7fffffff;	/* chucking least random bit */
+    *fp = (long)((unsigned long)*fp + (unsigned long)*rp);
+    i = (long)(((unsigned long)*fp >> 1) & 0x7fffffffUL);	/* chucking least random bit */
     if (++fp >= end_ptr) {
       fp = state;
       ++rp;

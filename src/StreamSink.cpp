@@ -1,4 +1,7 @@
 #include "StreamSink.h"
+#include <algorithm>
+#include <climits>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include "VideoDecoder.h"
@@ -12,22 +15,25 @@ StreamSink* StreamSink::createNew(UsageEnvironment& env, const char *mediumName,
 }
 
 StreamSink::StreamSink(UsageEnvironment& env, const char *mediumName, const char *codecName, Callback callback)
-    : MediaSink(env), fMediumName(mediumName), fCodecName(codecName), fCallback(callback)
+    : MediaSink(env), fReceiveBuffer(nullptr), fPacket(av_packet_alloc()),
+      fMediumName(mediumName), fCodecName(codecName), fCallback(std::move(callback))
 {
-    fReceiveBuffer = new u_int8_t[SINK_RECEIVE_BUFFER_SIZE];
+    fReceiveBuffer = new u_int8_t[SINK_RECEIVE_BUFFER_SIZE + AV_INPUT_BUFFER_PADDING_SIZE];
     memcpy(fReceiveBuffer, startCode4, sizeof(startCode4));
-    fH264OrH265 = strcmp(codecName, "H264") == 0 || strcmp(codecName, "H265") == 0;
+    memset(fReceiveBuffer + SINK_RECEIVE_BUFFER_SIZE, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+    fH264OrH265 = (codecName != nullptr) && (strcmp(codecName, "H264") == 0 || strcmp(codecName, "H265") == 0);
 }
 
 StreamSink::~StreamSink()
 {
+    av_packet_free(&fPacket);
     delete[] fReceiveBuffer;
 }
 
 void StreamSink::afterGettingFrame(void* clientData, unsigned frameSize, unsigned numTruncatedBytes,
     struct timeval presentationTime, unsigned durationInMicroseconds)
 {
-    StreamSink* sink = (StreamSink*) clientData;
+    StreamSink* sink = static_cast<StreamSink*>(clientData);
     sink->afterGettingFrame(frameSize, numTruncatedBytes, presentationTime, durationInMicroseconds);
 }
 
@@ -37,24 +43,34 @@ void StreamSink::afterGettingFrame(unsigned frameSize, unsigned numTruncatedByte
 #ifdef _DEBUG
     printDebugInfo(frameSize, numTruncatedBytes, presentationTime, durationInMicroseconds);
     envir() << "\n";
+#else
+    (void)numTruncatedBytes;
+    (void)durationInMicroseconds;
 #endif
 
-    uint8_t* buffer = fReceiveBuffer + 4;
-    if (fH264OrH265)
+    if (frameSize > 0 && fPacket != nullptr && fCallback)
     {
-        if ((memcmp(buffer, startCode4, sizeof(startCode4)) != 0 &&
-            memcmp(buffer, startCode3, sizeof(startCode3)) != 0))
+        uint8_t* buffer = fReceiveBuffer + 4;
+        memset(buffer + frameSize, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+        if (fH264OrH265)
         {
-            buffer -= 4;
-            frameSize += 4;
+            bool hasStart4 = (frameSize >= sizeof(startCode4) && memcmp(buffer, startCode4, sizeof(startCode4)) == 0);
+            bool hasStart3 = (frameSize >= sizeof(startCode3) && memcmp(buffer, startCode3, sizeof(startCode3)) == 0);
+            if (!hasStart4 && !hasStart3)
+            {
+                buffer -= 4;
+                frameSize += 4;
+            }
         }
+        av_packet_unref(fPacket);
+        fPacket->data = buffer;
+        fPacket->size = static_cast<int>(frameSize);
+        fPacket->pts = static_cast<int64_t>(presentationTime.tv_sec) * 1000 + presentationTime.tv_usec / 1000;
+        fPacket->dts = AV_NOPTS_VALUE;
+        fCallback(fPacket);
+        fPacket->data = nullptr;
+        fPacket->size = 0;
     }
-    AVPacket packet{};
-    packet.data = buffer;
-    packet.size = frameSize;
-    packet.pts = presentationTime.tv_sec * 1000 + presentationTime.tv_usec / 1000;
-    packet.dts = AV_NOPTS_VALUE;
-    fCallback(&packet);
 
     if (!continuePlaying())
         onSourceClosure(this);
@@ -63,11 +79,12 @@ void StreamSink::afterGettingFrame(unsigned frameSize, unsigned numTruncatedByte
 void StreamSink::printDebugInfo(unsigned frameSize, unsigned numTruncatedBytes,
     struct timeval presentationTime, unsigned durationInMicroseconds)
 {
+    (void)durationInMicroseconds;
     envir() << fMediumName << "/" << fCodecName << ":\tReceived " << frameSize << " bytes";
     if (numTruncatedBytes > 0) envir() << " (with " << numTruncatedBytes << " bytes truncated)";
     char uSecsStr[6 + 1]; // used to output the 'microseconds' part of the presentation time
-    sprintf(uSecsStr, "%06u", (unsigned) presentationTime.tv_usec);
-    envir() << ".\tPresentation time: " << (int) presentationTime.tv_sec << "." << uSecsStr;
+    snprintf(uSecsStr, sizeof(uSecsStr), "%06u", static_cast<unsigned>(presentationTime.tv_usec));
+    envir() << ".\tPresentation time: " << static_cast<int>(presentationTime.tv_sec) << "." << uSecsStr;
 }
 
 Boolean StreamSink::continuePlaying()
@@ -81,11 +98,11 @@ Boolean StreamSink::continuePlaying()
 
 SessionStreamSink *SessionStreamSink::createNew(UsageEnvironment &env, MediaSubsession &subsession, Callback callback)
 {
-    return new SessionStreamSink(env, subsession, callback);
+    return new SessionStreamSink(env, subsession, std::move(callback));
 }
 
 SessionStreamSink::SessionStreamSink(UsageEnvironment &env, MediaSubsession &subsession, Callback callback)
-    : StreamSink(env, subsession.mediumName(), subsession.codecName(), callback), fSubsession(subsession) {}
+    : StreamSink(env, subsession.mediumName(), subsession.codecName(), std::move(callback)), fSubsession(subsession) {}
 
 void SessionStreamSink::printDebugInfo(unsigned frameSize, unsigned numTruncatedBytes, timeval presentationTime, unsigned durationInMicroseconds)
 {
@@ -97,11 +114,14 @@ void SessionStreamSink::printDebugInfo(unsigned frameSize, unsigned numTruncated
     envir() << "\tNormal play time: " << fSubsession.getNormalPlayTime(presentationTime);
 }
 
-HTTPSink::HTTPSink(Callback onFrame) : onFrame(onFrame),
-    startMatcher{ std::vector(jpegStartCode, jpegStartCode + sizeof(jpegStartCode)) },
-    endMatcher{ std::vector(jpegEndCode, jpegEndCode + sizeof(jpegEndCode)) } {}
+HTTPSink::HTTPSink(Callback onFrame) : onFrame(std::move(onFrame)), fPacket(av_packet_alloc()),
+    startMatcher{ std::vector<uint8_t>(jpegStartCode, jpegStartCode + sizeof(jpegStartCode)) },
+    endMatcher{ std::vector<uint8_t>(jpegEndCode, jpegEndCode + sizeof(jpegEndCode)) } {}
 
-HTTPSink::~HTTPSink() {}
+HTTPSink::~HTTPSink()
+{
+    av_packet_free(&fPacket);
+}
 
 void HTTPSink::setBoundary(const std::string& boundary)
 {
@@ -114,69 +134,97 @@ void HTTPSink::setBoundary(const std::string& boundary)
 bool HTTPSink::writeData(const uint8_t* data, size_t size)
 {
 #ifdef _DEBUG
-    printf("video/mjpeg:\tReceived %u bytes.\n", (uint32_t) size);
+    printf("video/mjpeg:\tReceived %zu bytes.\n", size);
 #endif
 
-    if (size == 0)
+    if (data == nullptr || size == 0)
         return false;
 
-    if (buffer.size() + size > HTTP_RECEIVE_BUFFER_SIZE)
+    if (size > HTTP_RECEIVE_BUFFER_SIZE || buffer.size() > HTTP_RECEIVE_BUFFER_SIZE - size)
     {
-        fprintf(stderr, "Received data had overflowed by %u bytes\n",
-            (uint32_t) (buffer.size() + size - HTTP_RECEIVE_BUFFER_SIZE));
+        fprintf(stderr, "Received data had overflowed by %zu bytes\n",
+            buffer.size() + size - HTTP_RECEIVE_BUFFER_SIZE);
         buffer.clear();
         return false;
     }
 
     buffer.insert(buffer.end(), data, data + size);
 
-    boundaryMatcher.reset();
-    startMatcher.reset();
-    endMatcher.reset();
+    constexpr size_t npos = static_cast<size_t>(-1);
+    bool emittedAny = false;
 
-    uint8_t* start = nullptr;
-    uint8_t* end = nullptr;
-    uint8_t* p = buffer.data();
-
-    while (p < buffer.data() + buffer.size())
+    while (!buffer.empty())
     {
-        if (!start && startMatcher.match(*p))
+        boundaryMatcher.reset();
+        startMatcher.reset();
+        endMatcher.reset();
+
+        size_t start = npos;
+        size_t end = npos;
+        size_t i = 0;
+
+        while (i < buffer.size())
         {
-            start = p - startMatcher.size() + 1;
+            uint8_t byte = buffer[i];
+            if (start == npos)
+            {
+                if (startMatcher.match(byte))
+                {
+                    start = i + 1 - startMatcher.size();
+                }
+            }
+            else if (endMatcher.match(byte))
+            {
+                end = i + 1;
+                break;
+            }
+            if (boundaryMatcher.match(byte))
+            {
+                buffer.erase(buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(i + 1));
+                start = npos;
+                startMatcher.reset();
+                endMatcher.reset();
+                boundaryMatcher.reset();
+                i = 0;
+                continue;
+            }
+            i++;
         }
-        if (start && endMatcher.match(*p))
+
+        if (start != npos && end != npos)
         {
-            end = p + 1;
-            break;
+            size_t frameLen = end - start;
+            if (fPacket != nullptr && onFrame && frameLen <= static_cast<size_t>(INT_MAX))
+            {
+                av_packet_unref(fPacket);
+                if (av_new_packet(fPacket, static_cast<int>(frameLen)) == 0)
+                {
+                    memcpy(fPacket->data, buffer.data() + start, frameLen);
+                    fPacket->pts = AV_NOPTS_VALUE;
+                    fPacket->dts = AV_NOPTS_VALUE;
+                    onFrame(fPacket);
+                    av_packet_unref(fPacket);
+                    emittedAny = true;
+                }
+            }
+            buffer.erase(buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(end));
+            continue;
         }
-        if (boundaryMatcher.match(*p))
+
+        if (start != npos)
         {
-            buffer.erase(buffer.begin(), buffer.begin() + (p - buffer.data() + 1));
-            startMatcher.reset();
-            endMatcher.reset();
-            boundaryMatcher.reset();
+            if (start > 0)
+                buffer.erase(buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(start));
         }
-        p++;
-    }
-    if (!start)
-    {
-        buffer.clear();
-        return false;
-    }
-    if (!end)
-    {
-        buffer.erase(buffer.begin(), buffer.begin() + (start - buffer.data()));
-        return false;
+        else
+        {
+            size_t maxMarker = (std::max)(boundaryMatcher.size(), startMatcher.size());
+            size_t keep = maxMarker > 0 ? maxMarker - 1 : 0;
+            if (buffer.size() > keep)
+                buffer.erase(buffer.begin(), buffer.end() - static_cast<std::ptrdiff_t>(keep));
+        }
+        break;
     }
 
-    AVPacket packet{};
-    packet.data = start;
-    packet.size = end - start;
-    packet.pts = AV_NOPTS_VALUE;
-    packet.dts = AV_NOPTS_VALUE;
-    onFrame(&packet);
-
-    buffer.erase(buffer.begin(), buffer.begin() + (end - buffer.data()));
-
-    return true;
+    return emittedAny;
 }
