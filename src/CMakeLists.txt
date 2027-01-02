@@ -38,6 +38,10 @@ add_library(${PROJECT_NAME}
         $<$<OR:$<BOOL:${WIN32}>,$<BOOL:${CYGWIN}>>:CoralReefPlayer.rc>>
 )
 
+set_target_properties(${PROJECT_NAME} PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+)
+
 target_include_directories(${PROJECT_NAME}
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/.
@@ -101,26 +105,27 @@ if(APPLE AND BUILD_MACOS_FRAMEWORK)
         MACOSX_FRAMEWORK_SHORT_VERSION_STRING ${PROJECT_VERSION}.0
         VERSION ${PROJECT_VERSION}.0 # current version
         SOVERSION 1.0.0 # compatibility version
-        PUBLIC_HEADER coralreefplayer.h
+        PUBLIC_HEADER ${CMAKE_CURRENT_BINARY_DIR}/generated/coralreefplayer.h
         # XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY "iPhone Developer"
     )
 
     install(TARGETS ${PROJECT_NAME}
-        FRAMEWORK DESTINATION ${CMAKE_INSTALL_FULL_LIBDIR}
+        FRAMEWORK DESTINATION ${CMAKE_INSTALL_LIBDIR}
     )
 
     if(BUILD_DEMO AND BUILD_MACOS_BUNDLE)
         install(TARGETS ${PROJECT_NAME}
-            FRAMEWORK DESTINATION ${CMAKE_INSTALL_FULL_BINDIR}/CoralReefCam.app/Contents/Frameworks
+            FRAMEWORK DESTINATION ${CMAKE_INSTALL_BINDIR}/CoralReefCam.app/Contents/Frameworks
         )
     endif()
 else()
     install(TARGETS ${PROJECT_NAME}
-        LIBRARY DESTINATION ${CMAKE_INSTALL_FULL_LIBDIR}
-        RUNTIME DESTINATION ${CMAKE_INSTALL_FULL_BINDIR}
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
     )
 
     install(FILES ${CMAKE_CURRENT_BINARY_DIR}/generated/coralreefplayer.h
-        DESTINATION ${CMAKE_INSTALL_FULL_INCLUDEDIR}
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
     )
 endif()

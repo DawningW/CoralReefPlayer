@@ -29,10 +29,22 @@ else()
     endif()
 
     if(APPLE)
-        set(MACOSX_BUNDLE OFF CACHE BOOL "" FORCE) # Disable default behavior
-        if(${CMAKE_SYSTEM_NAME} STREQUAL "Darwin")
+        unset(CMAKE_MACOSX_BUNDLE)
+        set(CMAKE_MACOSX_BUNDLE OFF CACHE BOOL "" FORCE) # Disable default behavior
+        if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
             set(BUILD_MACOS_FRAMEWORK ON CACHE BOOL "Build library as Framework on macOS")
             set(BUILD_MACOS_BUNDLE ON CACHE BOOL "Build executable as App Bundle on macOS")
+            if(BUILD_MACOS_FRAMEWORK AND (
+                    BUILD_JAVA_BINDING OR
+                    BUILD_CSHARP_BINDING OR
+                    BUILD_PYTHON_BINDING OR
+                    BUILD_JS_BINDING OR
+                    BUILD_GO_BINDING OR
+                    BUILD_RUST_BINDING OR
+                    BUILD_CANGJIE_BINDING))
+                message(STATUS "Disabling BUILD_MACOS_FRAMEWORK because language bindings require a standard shared library (libCoralReefPlayer.dylib)")
+                set(BUILD_MACOS_FRAMEWORK OFF CACHE BOOL "Build library as Framework on macOS" FORCE)
+            endif()
         endif()
     elseif(EMSCRIPTEN)
         set(USE_PTHREAD OFF CACHE BOOL "Enable emscripten pthread support")
@@ -80,6 +92,7 @@ endif()
 add_subdirectory(src)
 set(BUILD_TEST ON CACHE BOOL "Build test")
 if(BUILD_TEST)
+    enable_testing()
     add_subdirectory(test)
 endif()
 add_subdirectory(binding)
