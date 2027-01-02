@@ -6,8 +6,8 @@ if(WIN32)
     set(SDL2_DIR "${THIRD_PARTY_DIR}/SDL2/cmake" CACHE PATH "")
     find_package(SDL2 2.28.0 REQUIRED)
     install(IMPORTED_RUNTIME_ARTIFACTS SDL2::SDL2
-        LIBRARY DESTINATION ${CMAKE_INSTALL_FULL_LIBDIR}
-        RUNTIME DESTINATION ${CMAKE_INSTALL_FULL_BINDIR}
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
     )
 elseif(EMSCRIPTEN)
     set(SDL2_DIR "${EMSCRIPTEN_ROOT_PATH}/tools/ports/sdl2" CACHE PATH "")
@@ -25,8 +25,8 @@ if(NOT OpenCV_FOUND)
 endif()
 if(WIN32 AND ENABLE_OPENCV)
     install(IMPORTED_RUNTIME_ARTIFACTS ${OpenCV_LIBS}
-        LIBRARY DESTINATION ${CMAKE_INSTALL_FULL_LIBDIR}
-        RUNTIME DESTINATION ${CMAKE_INSTALL_FULL_BINDIR}
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
     )
 endif()
 
@@ -35,11 +35,35 @@ add_subdirectory(${THIRD_PARTY_DIR}/implot implot)
 
 if(APPLE)
     set(CMAKE_MACOSX_RPATH 1)
-endif()
-if(APPLE AND BUILD_MACOS_FRAMEWORK AND BUILD_MACOS_BUNDLE)
     list(APPEND CMAKE_INSTALL_RPATH "@executable_path/../Frameworks")
-else()
-    list(APPEND CMAKE_INSTALL_RPATH ${CMAKE_INSTALL_FULL_LIBDIR})
+endif()
+if(APPLE OR (UNIX AND NOT EMSCRIPTEN))
+    if(APPLE)
+        set(_crp_rpath_origin "@executable_path")
+    else()
+        set(_crp_rpath_origin "$ORIGIN")
+    endif()
+    if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
+        list(APPEND CMAKE_INSTALL_RPATH "${CMAKE_INSTALL_LIBDIR}")
+    elseif(IS_ABSOLUTE "${CMAKE_INSTALL_BINDIR}")
+        list(APPEND CMAKE_INSTALL_RPATH "${CMAKE_INSTALL_FULL_LIBDIR}")
+    else()
+        if(APPLE AND BUILD_MACOS_BUNDLE)
+            set(_crp_rpath_from "/${CMAKE_INSTALL_BINDIR}/CoralReefCam.app/Contents/MacOS")
+        else()
+            set(_crp_rpath_from "/${CMAKE_INSTALL_BINDIR}")
+        endif()
+        set(_crp_rpath_to "/${CMAKE_INSTALL_LIBDIR}")
+        cmake_path(NORMAL_PATH _crp_rpath_from)
+        cmake_path(NORMAL_PATH _crp_rpath_to)
+        file(RELATIVE_PATH _crp_rpath_rel "${_crp_rpath_from}" "${_crp_rpath_to}")
+        string(REGEX REPLACE "/+$" "" _crp_rpath_rel "${_crp_rpath_rel}")
+        if(_crp_rpath_rel STREQUAL "" OR _crp_rpath_rel STREQUAL ".")
+            list(APPEND CMAKE_INSTALL_RPATH "${_crp_rpath_origin}")
+        else()
+            list(APPEND CMAKE_INSTALL_RPATH "${_crp_rpath_origin}/${_crp_rpath_rel}")
+        endif()
+    endif()
 endif()
 
 add_executable(${PROJECT_NAME}
@@ -106,15 +130,15 @@ elseif(EMSCRIPTEN)
     )
 endif()
 
-if (NOT EMSCRIPTEN)
+if(NOT EMSCRIPTEN)
     install(TARGETS ${PROJECT_NAME}
-        DESTINATION ${CMAKE_INSTALL_FULL_BINDIR}
+        DESTINATION ${CMAKE_INSTALL_BINDIR}
     )
 else()
     install(FILES
         ${CMAKE_CURRENT_BINARY_DIR}/index.html
         ${CMAKE_CURRENT_BINARY_DIR}/index.js
         ${CMAKE_CURRENT_BINARY_DIR}/index.wasm
-        DESTINATION ${CMAKE_INSTALL_FULL_BINDIR}
+        DESTINATION ${CMAKE_INSTALL_BINDIR}
     )
 endif()

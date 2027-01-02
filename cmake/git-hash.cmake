@@ -6,10 +6,14 @@ find_package(Git QUIET)
 if(GIT_FOUND)
     execute_process(
         COMMAND ${GIT_EXECUTABLE} describe --abbrev=7 --dirty --always
-        OUTPUT_VARIABLE GIT_HASH
+        RESULT_VARIABLE GIT_RESULT
+        OUTPUT_VARIABLE _GIT_HASH
         OUTPUT_STRIP_TRAILING_WHITESPACE
         ERROR_QUIET
     )
+    if(GIT_RESULT EQUAL 0 AND NOT _GIT_HASH STREQUAL "")
+        set(GIT_HASH "${_GIT_HASH}")
+    endif()
 endif()
 
 message(STATUS "Git hash is ${GIT_HASH}")

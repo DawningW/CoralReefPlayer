@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [ v1 ]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   lint:
     runs-on: ubuntu-latest
@@ -30,34 +34,64 @@ jobs:
       if: runner.os == 'Linux'
       run: |
         sudo apt-get update
-        sudo apt-get install -y ffmpeg libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev libsdl2-dev gcc-14 g++-14
+        sudo apt-get install -y --no-install-recommends ffmpeg libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev libsdl2-dev gcc-14 g++-14
         sudo update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-14 100
         sudo update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-14 100
 
     - name: Install dependencies (macOS)
       if: runner.os == 'macOS'
+      env:
+        HOMEBREW_NO_AUTO_UPDATE: 1
+        HOMEBREW_NO_INSTALL_CLEANUP: 1
+        HOMEBREW_NO_ENV_HINTS: 1
       run: brew install ffmpeg sdl2
 
     - name: Build
       run: cmake -B build -G Ninja -DHTTPLIB_USE_ZSTD_IF_AVAILABLE=OFF -DBUILD_DEMO=ON && cmake --build build
 
-    - name: Test
-      if: runner.os == 'Linux'
+    - name: Test (Linux / macOS)
+      if: runner.os != 'Windows'
+      shell: bash
       run: |
-        wget -q https://github.com/bluenviron/mediamtx/releases/download/v1.14.0/mediamtx_v1.14.0_linux_amd64.tar.gz
-        tar -xzf mediamtx_v1.14.0_linux_amd64.tar.gz
-        nohup ./mediamtx &
+        trap 'for pid in "${FFMPEG_PID:-}" "${MEDIAMTX_PID:-}"; do [ -n "$pid" ] && kill "$pid" 2>/dev/null || true; done' EXIT
+
+        case "$(uname -s)" in
+          Linux)  MTX_OS=linux ;;
+          Darwin) MTX_OS=darwin ;;
+          *)      echo "Unsupported OS: $(uname -s)" >&2; exit 1 ;;
+        esac
+        case "$(uname -m)" in
+          x86_64|amd64)  MTX_ARCH=amd64 ;;
+          arm64|aarch64) MTX_ARCH=arm64 ;;
+          *)             echo "Unsupported arch: $(uname -m)" >&2; exit 1 ;;
+        esac
+
+        curl -fsSL -o mediamtx.tar.gz "https://github.com/bluenviron/mediamtx/releases/download/v1.14.0/mediamtx_v1.14.0_${MTX_OS}_${MTX_ARCH}.tar.gz"
+        tar -xzf mediamtx.tar.gz
+        ./mediamtx </dev/null >/dev/null 2>&1 &
         MEDIAMTX_PID=$!
-        sleep 5
+        for _ in {1..50}; do
+          kill -0 "$MEDIAMTX_PID" 2>/dev/null || exit 1
+          python3 -c "import socket; s = socket.create_connection(('127.0.0.1', 8554), 0.5); s.close()" 2>/dev/null && break
+          sleep 0.2
+        done
 
-        ffmpeg -f lavfi -i "testsrc=size=1280x720:rate=30,format=yuv420p" -t 300 -c:v libx264 -preset ultrafast -g 30 -f rtsp rtsp://127.0.0.1:8554/test &
+        ffmpeg -f lavfi -i "testsrc=size=1280x720:rate=30,format=yuv420p" -t 300 -c:v libx264 -preset ultrafast -g 30 -f rtsp rtsp://127.0.0.1:8554/test </dev/null >/dev/null 2>&1 &
         FFMPEG_PID=$!
-        sleep 5
+        for _ in {1..50}; do
+          kill -0 "$FFMPEG_PID" 2>/dev/null || exit 1
+          python3 -c "import subprocess, sys; subprocess.run(sys.argv[1:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2, check=True)" ffprobe -v error -rtsp_transport tcp -analyzeduration 500000 -probesize 500000 -i rtsp://127.0.0.1:8554/test -show_entries stream=codec_type -of csv=p=0 2>/dev/null && break
+          sleep 0.2
+        done
 
-        cd build/test && ctest -V # --output-on-failure
+        ctest --test-dir build/test --output-on-failure -V
+
+    - name: Test (Windows)
+      if: runner.os == 'Windows'
+      shell: bash
+      run: ctest --test-dir build/test -R '^unit_test$' --output-on-failure --no-tests=ignore -V
 
   test-bindings:
-    needs: build-and-test
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -84,9 +118,10 @@ jobs:
       uses: actions/checkout@v4
 
     - name: Install dependencies
+      if: matrix.lang != 'wasm'
       run: |
         sudo apt-get update
-        sudo apt-get install -y ffmpeg libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev libsdl2-dev
+        sudo apt-get install -y --no-install-recommends ffmpeg libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev
 
     - name: Setup environment
       run: |
@@ -135,15 +170,25 @@ jobs:
     - name: Test ${{ matrix.lang }} binding
       if: matrix.lang != 'wasm'
       run: |
+        trap 'for pid in "${FFMPEG_PID:-}" "${MEDIAMTX_PID:-}"; do [ -n "$pid" ] && kill "$pid" 2>/dev/null || true; done' EXIT
+
         wget -q https://github.com/bluenviron/mediamtx/releases/download/v1.14.0/mediamtx_v1.14.0_linux_amd64.tar.gz
         tar -xzf mediamtx_v1.14.0_linux_amd64.tar.gz
-        nohup ./mediamtx &
+        ./mediamtx </dev/null >/dev/null 2>&1 &
         MEDIAMTX_PID=$!
-        sleep 5
+        for _ in $(seq 1 50); do
+          kill -0 "$MEDIAMTX_PID" 2>/dev/null || exit 1
+          (echo >/dev/tcp/127.0.0.1/8554) >/dev/null 2>&1 && break
+          sleep 0.2
+        done
 
-        ffmpeg -f lavfi -i "testsrc=size=1280x720:rate=30,format=yuv420p" -t 300 -c:v libx264 -preset ultrafast -g 30 -f rtsp rtsp://127.0.0.1:8554/test &
+        ffmpeg -f lavfi -i "testsrc=size=1280x720:rate=30,format=yuv420p" -t 300 -c:v libx264 -preset ultrafast -g 30 -f rtsp rtsp://127.0.0.1:8554/test </dev/null >/dev/null 2>&1 &
         FFMPEG_PID=$!
-        sleep 5
+        for _ in $(seq 1 50); do
+          kill -0 "$FFMPEG_PID" 2>/dev/null || exit 1
+          timeout 2 ffprobe -v error -rtsp_transport tcp -analyzeduration 500000 -probesize 500000 -i rtsp://127.0.0.1:8554/test -show_entries stream=codec_type -of csv=p=0 >/dev/null 2>&1 && break
+          sleep 0.2
+        done
 
         case "${{ matrix.lang }}" in
           java)
@@ -180,12 +225,3 @@ jobs:
             cjpm test
             ;;
         esac
-
-        # if [ -n "$FFMPEG_PID" ]; then
-        #     echo "Killing FFmpeg process..."
-        #     kill -9 $FFMPEG_PID 2>/dev/null
-        # fi
-        # if [ -n "$MEDIAMTX_PID" ]; then
-        #     echo "Killing MediaMTX process..."
-        #     kill -9 $MEDIAMTX_PID 2>/dev/null
-        # fi
